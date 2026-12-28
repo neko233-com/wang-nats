@@ -1,0 +1,6 @@
+[package]
+name = "wang-nats"
+version = "0.1.0"
+entry = "src/Lib.wang"
+description = "Bounded synchronous Core NATS client and binary-safe wire codec"
+[dependencies]

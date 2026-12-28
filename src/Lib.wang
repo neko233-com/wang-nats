@@ -1,0 +1,242 @@
+// Core NATS wire codec. Bounded allocations; binary payloads never pass through strings.
+import jsonwire;
+pub class Encoded {
+    Ok: bool;
+    Data: bytes;
+}
+pub class Message {
+    Ok: bool;
+    Kind: string;
+    Subject: string;
+    SubscriptionId: int64;
+    Reply: string;
+    Length: int32;
+    Detail: string;
+    Data: bytes;
+}
+fn ErrorMessage(reason: string) -> Message {
+    return new Message { Ok: false, Kind: "", Subject: "", SubscriptionId: 0, Reply: "", Length: 0, Detail: reason, Data: Bytes.New(0) };
+}
+fn Control(kind: string, detail: string) -> Message {
+    return new Message { Ok: true, Kind: kind, Subject: "", SubscriptionId: 0, Reply: "", Length: 0, Detail: detail, Data: Bytes.New(0) };
+}
+fn IsSubject(value: string, wildcards: bool) -> bool {
+    var data = value.AsBytes();
+    if (data.Len() == 0 || data.Len() > 1024) { return false; }
+    var start: int32 = 0;
+    var i: int32 = 0;
+    while (i < data.Len()) {
+        var c = data[i];
+        if (c < 33 || c > 126) { return false; }
+        if (c == 46) {
+            if (i == start) { return false; }
+            start = i + 1;
+        } else {
+            if (c == 42 || c == 62) {
+                if (!wildcards || i != start) { return false; }
+                if (c == 62 && i + 1 != data.Len()) { return false; }
+                if (i + 1 < data.Len() && data[i+1] != 46) { return false; }
+            }
+        }
+        i += 1;
+    }
+    return start < data.Len();
+}
+fn ValidLimit(limit: int32) -> bool { return limit >= 0 && limit <= 16777216; }
+pub fn EncodePublish(subject: string, reply: string, payload: bytes, limit: int32) -> Encoded {
+    if (!ValidLimit(limit) || payload.Len() > limit || !IsSubject(subject, false) || (reply != "" && !IsSubject(reply, false))) {
+        return new Encoded { Ok: false, Data: Bytes.New(0) };
+    }
+    var line: string = "PUB " + subject;
+    if (reply != "") { line = line + " " + reply; }
+    var header = (line + " " + ToString(payload.Len()) + "\r\n").AsBytes();
+    var frame = Bytes.New(header.Len() + payload.Len() + 2);
+    var i: int32 = 0;
+    while (i < header.Len()) { frame[i] = header[i]; i += 1; }
+    var j: int32 = 0;
+    while (j < payload.Len()) { frame[i+j] = payload[j]; j += 1; }
+    frame[i+j] = 13; frame[i+j+1] = 10;
+    return new Encoded { Ok: true, Data: frame };
+}
+pub fn EncodeSubscribe(subject: string, group: string, sid: int64) -> string {
+    if (!IsSubject(subject, true) || sid <= 0 || sid > 2147483647 || (group != "" && !IsSubject(group, false))) { return ""; }
+    var line = "SUB " + subject;
+    if (group != "") { line = line + " " + group; }
+    return line + " " + ToString(sid) + "\r\n";
+}
+pub fn EncodeUnsubscribe(sid: int64, maxMessages: int32) -> string {
+    if (sid <= 0 || sid > 2147483647 || maxMessages < 0) { return ""; }
+    if (maxMessages == 0) { return "UNSUB " + ToString(sid) + "\r\n"; }
+    return "UNSUB " + ToString(sid) + " " + ToString(maxMessages) + "\r\n";
+}
+fn ParsePositive(text: string, cap: int64) -> int64 {
+    var b = text.AsBytes();
+    if (b.Len() == 0 || b.Len() > 10) { return -1; }
+    var value: int64 = 0;
+    var i: int32 = 0;
+    while (i < b.Len()) {
+        if (b[i] < 48 || b[i] > 57) { return -1; }
+        value = value * 10 + (b[i] - 48);
+        if (value > cap) { return -1; }
+        i += 1;
+    }
+    return value;
+}
+pub fn DecodeControl(line: string, limit: int32) -> Message {
+    if (!ValidLimit(limit) || line.Len() > 8192 || line == "") { return ErrorMessage("invalid control size"); }
+    if (line == "PING" || line == "PONG" || line == "+OK") { return Control(line, ""); }
+    if (line.StartsWith("INFO ")) { return Control("INFO", line.Substr(5, line.Len()-5)); }
+    if (line.StartsWith("-ERR ")) { return ErrorMessage(line.Substr(5, line.Len()-5)); }
+    var parts: [string] = line.Split(" ");
+    if ((parts.Len() != 4 && parts.Len() != 5) || parts[0] != "MSG") { return ErrorMessage("unsupported or malformed control"); }
+    var subject = parts[1]; var sid = ParsePositive(parts[2], 2147483647);
+    var reply: string = "";
+    if (parts.Len() == 5) { reply = parts[3]; }
+    var length = ParsePositive(parts[parts.Len()-1], limit);
+    if (!IsSubject(subject, false) || sid <= 0 || length < 0 || (parts.Len() == 5 && !IsSubject(reply, false))) { return ErrorMessage("invalid message header"); }
+    return new Message { Ok: true, Kind: "MSG", Subject: subject, SubscriptionId: sid, Reply: reply, Length: length as int32, Detail: "", Data: Bytes.New(0) };
+}
+
+// The underlying Net API may trap on I/O errors; EOF and malformed protocol return explicit errors.
+// Use one caller per socket. Read exactly the message body and its trailing delimiter.
+pub class Client {
+    Socket: int64;
+    Limit: int32;
+    Ready: bool;
+    Closed: bool;
+    Subscriptions: int32;
+}
+pub fn Close(client: Client) -> void {
+    if (!client.Closed) {
+        Net.Close(client.Socket);
+        client.Closed = true; client.Ready = false;
+    }
+}
+fn ReadExact(socket: int64, buffer: bytes) -> bool {
+    var offset: int32 = 0;
+    while (offset < buffer.Len()) {
+        var got = Net.TcpRecvInto(socket, buffer, offset, buffer.Len()-offset);
+        if (got <= 0) { return false; }
+        offset += got as int32;
+    }
+    return true;
+}
+fn SendExact(socket: int64, data: bytes) -> bool {
+    var offset: int32 = 0;
+    while (offset < data.Len()) {
+        var got = Net.TcpSendBytes(socket, data.View().Sub(offset, data.Len()));
+        if (got <= 0) { return false; }
+        offset += got as int32;
+    }
+    return true;
+}
+fn ReadFrame(client: Client) -> Message {
+    var line = Bytes.New(8192);
+    var one = Bytes.New(1);
+    var used: int32 = 0;
+    var ended = false;
+    while (used < line.Len()) {
+        if (!ReadExact(client.Socket, one)) { return ErrorMessage("truncated control"); }
+        if (one[0] == 13) {
+            if (!ReadExact(client.Socket, one) || one[0] != 10) { return ErrorMessage("invalid CRLF"); }
+            ended = true; break;
+        }
+        if (one[0] < 32 || one[0] > 126) { return ErrorMessage("unsupported control byte"); }
+        line[used] = one[0]; used += 1;
+    }
+    if (!ended) { return ErrorMessage("control too long"); }
+    var frame = DecodeControl(line.Slice(0, used).AsString(), client.Limit);
+    if (!frame.Ok || frame.Kind != "MSG") { return frame; }
+    frame.Data = Bytes.New(frame.Length);
+    var delimiter = Bytes.New(2);
+    if (!ReadExact(client.Socket, frame.Data) || !ReadExact(client.Socket, delimiter) || delimiter[0] != 13 || delimiter[1] != 10) {
+        return ErrorMessage("truncated message or invalid delimiter");
+    }
+    return frame;
+}
+fn SendLine(client: Client, text: string) -> bool {
+    return SendExact(client.Socket, text.AsBytes());
+}
+// Takes ownership of an already opened TCP socket; validates capabilities before CONNECT.
+pub fn Handshake(socket: int64, limit: int32, timeoutMs: int32) -> Client {
+    var client = new Client { Socket: socket, Limit: limit, Ready: false, Closed: false, Subscriptions: 0 };
+    if (!ValidLimit(limit) || limit == 0 || timeoutMs <= 0) { Close(client); return client; }
+    Net.SetTimeout(socket, timeoutMs);
+    var info = ReadFrame(client);
+    if (!info.Ok || info.Kind != "INFO") { Close(client); return client; }
+    var raw = info.Detail.AsBytes();
+    if (!jsonwire.scan_window(raw, 0, raw.Len(), 8192, 16, 1024).ok) { Close(client); return client; }
+    var settings = Json.Parse(info.Detail);
+    if (Json.Type(settings) != "object") { Close(client); return client; }
+    if ((Json.Has(settings, "tls_required") && Json.Type(Json.Get(settings, "tls_required")) != "bool") ||
+        (Json.Has(settings, "ssl_required") && Json.Type(Json.Get(settings, "ssl_required")) != "bool") ||
+        (Json.Has(settings, "auth_required") && Json.Type(Json.Get(settings, "auth_required")) != "bool") ||
+        Json.Type(Json.Get(settings, "max_payload")) != "int") { Close(client); return client; }
+    if ((Json.Has(settings, "tls_required") && Json.AsBool(Json.Get(settings, "tls_required"))) ||
+        (Json.Has(settings, "ssl_required") && Json.AsBool(Json.Get(settings, "ssl_required"))) ||
+        (Json.Has(settings, "auth_required") && Json.AsBool(Json.Get(settings, "auth_required"))) ||
+        Json.Has(settings, "nonce") || !Json.Has(settings, "max_payload")) { Close(client); return client; }
+    var serverLimit = Json.AsI64(Json.Get(settings, "max_payload"));
+    if (serverLimit <= 0) { Close(client); return client; }
+    if (serverLimit < limit) { client.Limit = serverLimit as int32; }
+    if (!SendLine(client, r#"CONNECT {"verbose":false,"pedantic":true,"tls_required":false,"lang":"wang","version":"0.1.0","protocol":0,"headers":false}"# + "\r\nPING\r\n")) { Close(client); return client; }
+    var i: int32 = 0;
+    while (i < 32) {
+        var event = ReadFrame(client);
+        if (!event.Ok) { break; }
+        if (event.Kind == "PONG") { client.Ready = true; return client; }
+        if (event.Kind == "PING") { if (!SendLine(client, "PONG\r\n")) { break; } }
+        else if (event.Kind != "+OK") { break; }
+        i += 1;
+    }
+    Close(client); return client;
+}
+pub fn Connect(address: string, limit: int32, timeoutMs: int32) -> Client {
+    if (!ValidLimit(limit) || limit == 0 || timeoutMs <= 0) { return new Client { Socket: -1, Limit: 0, Ready: false, Closed: true, Subscriptions: 0 }; }
+    return Handshake(Net.TcpConnect(address), limit, timeoutMs);
+}
+pub fn Publish(client: Client, subject: string, reply: string, payload: bytes) -> bool {
+    if (!client.Ready) { return false; }
+    var frame = EncodePublish(subject, reply, payload, client.Limit);
+    if (!frame.Ok) { return false; }
+    if (!SendExact(client.Socket, frame.Data)) { Close(client); return false; }
+    return true;
+}
+pub fn Subscribe(client: Client, subject: string, group: string, sid: int64) -> bool {
+    if (!client.Ready) { return false; }
+    var command = EncodeSubscribe(subject, group, sid);
+    if (command == "") { return false; }
+    if (!SendLine(client, command)) { Close(client); return false; }
+    client.Subscriptions += 1;
+    return true;
+}
+pub fn Unsubscribe(client: Client, sid: int64, maxMessages: int32) -> bool {
+    if (!client.Ready) { return false; }
+    var command = EncodeUnsubscribe(sid, maxMessages);
+    if (command == "") { return false; }
+    if (!SendLine(client, command)) { Close(client); return false; }
+    return true;
+}
+pub fn Receive(client: Client) -> Message {
+    if (!client.Ready) { return ErrorMessage("client not ready"); }
+    var i: int32 = 0;
+    while (i < 32) {
+        var event = ReadFrame(client);
+        if (!event.Ok) { Close(client); return event; }
+        if (event.Kind == "MSG") { return event; }
+        if (event.Kind == "PING") {
+            if (!SendLine(client, "PONG\r\n")) { break; }
+        } else if (event.Kind != "PONG" && event.Kind != "+OK") { break; }
+        i += 1;
+    }
+    Close(client); return ErrorMessage("unexpected or excessive control messages");
+}
+// Dedicated connection only, one caller-supplied unique inbox per request. The server auto-unsubscribes after one response.
+pub fn Request(client: Client, subject: string, inbox: string, payload: bytes) -> Message {
+    if (!client.Ready || client.Subscriptions != 0 || !IsSubject(inbox, false) || !EncodePublish(subject, inbox, payload, client.Limit).Ok) { return ErrorMessage("invalid request or non-dedicated client"); }
+    if (!Subscribe(client, inbox, "", 1) || !Unsubscribe(client, 1, 1) || !Publish(client, subject, inbox, payload)) { Close(client); return ErrorMessage("request send failed"); }
+    var message = Receive(client);
+    if (!message.Ok || message.SubscriptionId != 1 || message.Subject != inbox) { Close(client); return ErrorMessage("invalid response"); }
+    client.Subscriptions = 0;
+    return message;
+}
