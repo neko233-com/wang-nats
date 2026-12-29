@@ -97,7 +97,7 @@ pub fn DecodeControl(line: string, limit: int32) -> Message {
     return new Message { Ok: true, Kind: "MSG", Subject: subject, SubscriptionId: sid, Reply: reply, Length: length as int32, Detail: "", Data: Bytes.New(0) };
 }
 
-// The underlying Net API may trap on I/O errors; EOF and malformed protocol return explicit errors.
+// Synchronous single-owner operations use nonblocking I/O and one monotonic deadline.
 // Use one caller per socket. Read exactly the message body and its trailing delimiter.
 pub class Client {
     Socket: int64;
@@ -108,6 +108,10 @@ pub class Client {
     ReadBuffer: bytes;
     ReadStart: int32;
     ReadEnd: int32;
+    TimeoutMs: int32;
+    DeadlineUs: int64;
+    Poll: bytes;
+    LastError: string;
 }
 pub fn Close(client: Client) -> void {
     if (!client.Closed) {
@@ -115,13 +119,61 @@ pub fn Close(client: Client) -> void {
         client.Closed = true; client.Ready = false;
     }
 }
+fn ValidTimeout(timeoutMs: int32) -> bool { return timeoutMs >= 1 && timeoutMs <= 60000; }
+fn FailedClient(reason: string) -> Client {
+    return new Client { Socket: -1, Limit: 0, Ready: false, Closed: true, Subscriptions: 0, ReadBuffer: Bytes.New(0), ReadStart: 0, ReadEnd: 0, TimeoutMs: 0, DeadlineUs: 0, Poll: Bytes.New(0), LastError: reason };
+}
+fn Begin(client: Client) {
+    client.DeadlineUs = Time.NowUs() + (client.TimeoutMs as int64) * 1000;
+    client.LastError = "";
+}
+fn WithinDeadline(client: Client) -> bool {
+    if (Time.NowUs() < client.DeadlineUs) { return true; }
+    client.LastError = "timeout";
+    return false;
+}
+fn WaitReady(client: Client, interest: int32) -> bool {
+    client.Poll[8] = interest;
+    while (WithinDeadline(client)) {
+        var remaining = client.DeadlineUs - Time.NowUs();
+        if (remaining <= 0) { break; }
+        var millis = Math.Imin(1000, (remaining+999)/1000) as int32;
+        var ready = Net.TcpPoll(client.Poll, 0, 1, millis);
+        if (ready < 0) { client.LastError = "poll failed"; return false; }
+        if (ready > 0) {
+            // Retry the operation itself on terminal readiness to observe EOF or error.
+            // If the requested bit is absent and no more data is readable, fail closed.
+            var mask = client.Poll[12];
+            if (mask >= 4 && (mask % (interest*2)) < interest) {
+                client.LastError = "connection closed"; return false;
+            }
+            return WithinDeadline(client);
+        }
+    }
+    client.LastError = "timeout";
+    return false;
+}
+fn ReceiveWindow(client: Client, buffer: bytes, start: int32, count: int32) -> int32 {
+    while (WithinDeadline(client)) {
+        var got = Net.TryTcpRecvInto(client.Socket, buffer, start, count);
+        if (got == -1) { if (!WaitReady(client, 1)) { return -2; } continue; }
+        if (got <= 0) { client.LastError = "connection closed or receive failed"; return -2; }
+        return got as int32;
+    }
+    return -2;
+}
+fn ErrorFor(client: Client, fallback: string) -> string {
+    if (client.LastError != "") { return client.LastError; }
+    return fallback;
+}
 // Refill only after all buffered bytes have been consumed. A single receive
 // may contain multiple control lines, message bodies and their delimiters.
 fn Fill(client: Client) -> bool {
+    if (!WithinDeadline(client)) { return false; }
     if (client.ReadStart < client.ReadEnd) { return true; }
     client.ReadStart = 0;
     client.ReadEnd = 0;
-    var got = Net.TcpRecvInto(client.Socket, client.ReadBuffer, 0, client.ReadBuffer.Len());
+    var got = ReceiveWindow(client, client.ReadBuffer, 0, client.ReadBuffer.Len());
     if (got <= 0) { return false; }
     client.ReadEnd = got as int32;
     return true;
@@ -135,9 +187,10 @@ fn ReadByte(client: Client) -> int32 {
 fn ReadExact(client: Client, buffer: bytes) -> bool {
     var offset: int32 = 0;
     while (offset < buffer.Len()) {
+        if (!WithinDeadline(client)) { return false; }
         if (client.ReadStart >= client.ReadEnd) {
             // Payload bytes already have an owned destination; avoid another copy.
-            var got = Net.TcpRecvInto(client.Socket, buffer, offset, buffer.Len()-offset);
+            var got = ReceiveWindow(client, buffer, offset, buffer.Len()-offset);
             if (got <= 0) { return false; }
             offset += got as int32;
         } else {
@@ -148,11 +201,13 @@ fn ReadExact(client: Client, buffer: bytes) -> bool {
     }
     return true;
 }
-fn SendExact(socket: int64, data: bytes) -> bool {
+fn SendExact(client: Client, data: bytes) -> bool {
     var offset: int32 = 0;
     while (offset < data.Len()) {
-        var got = Net.TcpSendBytes(socket, data.View().Sub(offset, data.Len()));
-        if (got <= 0) { return false; }
+        if (!WithinDeadline(client)) { return false; }
+        var got = Net.TryTcpSendWindow(client.Socket, data, offset, data.Len()-offset);
+        if (got == -1) { if (!WaitReady(client, 2)) { return false; } continue; }
+        if (got <= 0) { client.LastError = "send failed"; return false; }
         offset += got as int32;
     }
     return true;
@@ -163,9 +218,9 @@ fn ReadFrame(client: Client) -> Message {
     var ended = false;
     while (used <= line.Len()) {
         var value = ReadByte(client);
-        if (value < 0) { return ErrorMessage("truncated control"); }
+        if (value < 0) { return ErrorMessage(ErrorFor(client, "truncated control")); }
         if (value == 13) {
-            if (ReadByte(client) != 10) { return ErrorMessage("invalid CRLF"); }
+            if (ReadByte(client) != 10) { return ErrorMessage(ErrorFor(client, "invalid CRLF")); }
             ended = true; break;
         }
         if (used == line.Len()) { break; }
@@ -178,18 +233,21 @@ fn ReadFrame(client: Client) -> Message {
     frame.Data = Bytes.New(frame.Length);
     var delimiter = Bytes.New(2);
     if (!ReadExact(client, frame.Data) || !ReadExact(client, delimiter) || delimiter[0] != 13 || delimiter[1] != 10) {
-        return ErrorMessage("truncated message or invalid delimiter");
+        return ErrorMessage(ErrorFor(client, "truncated message or invalid delimiter"));
     }
     return frame;
 }
 fn SendLine(client: Client, text: string) -> bool {
-    return SendExact(client.Socket, text.AsBytes());
+    return SendExact(client, text.AsBytes());
 }
 // Takes ownership of an already opened TCP socket; validates capabilities before CONNECT.
-pub fn Handshake(socket: int64, limit: int32, timeoutMs: int32) -> Client {
-    var client = new Client { Socket: socket, Limit: limit, Ready: false, Closed: false, Subscriptions: 0, ReadBuffer: Bytes.New(8192), ReadStart: 0, ReadEnd: 0 };
-    if (!ValidLimit(limit) || limit == 0 || timeoutMs <= 0) { Close(client); return client; }
-    Net.SetTimeout(socket, timeoutMs);
+fn HandshakeUntil(socket: int64, limit: int32, timeoutMs: int32, deadlineUs: int64) -> Client {
+    if (socket <= 0) { return FailedClient("invalid socket"); }
+    var client = new Client { Socket: socket, Limit: limit, Ready: false, Closed: false, Subscriptions: 0, ReadBuffer: Bytes.New(8192), ReadStart: 0, ReadEnd: 0, TimeoutMs: timeoutMs, DeadlineUs: deadlineUs, Poll: Bytes.New(16), LastError: "" };
+    if (!ValidLimit(limit) || limit == 0 || !ValidTimeout(timeoutMs)) { client.LastError = "invalid limits"; Close(client); return client; }
+    var handle = socket;
+    for i in 0..8 { client.Poll[i] = (handle%256) as int32; handle = handle/256; }
+    Net.TcpSetNonblocking(socket, true);
     var info = ReadFrame(client);
     if (!info.Ok || info.Kind != "INFO") { Close(client); return client; }
     var raw = info.Detail.AsBytes();
@@ -219,18 +277,26 @@ pub fn Handshake(socket: int64, limit: int32, timeoutMs: int32) -> Client {
     }
     Close(client); return client;
 }
-pub fn Connect(address: string, limit: int32, timeoutMs: int32) -> Client {
-    if (!ValidLimit(limit) || limit == 0 || timeoutMs <= 0) { return new Client { Socket: -1, Limit: 0, Ready: false, Closed: true, Subscriptions: 0, ReadBuffer: Bytes.New(0), ReadStart: 0, ReadEnd: 0 }; }
-    return Handshake(Net.TcpConnect(address), limit, timeoutMs);
+// Caller transfers a valid connected socket. Subsequent operations each receive one timeout.
+pub fn Handshake(socket: int64, limit: int32, timeoutMs: int32) -> Client {
+    return HandshakeUntil(socket, limit, timeoutMs, Time.NowUs()+(timeoutMs as int64)*1000);
 }
-pub fn Publish(client: Client, subject: string, reply: string, payload: bytes) -> bool {
+// Literal IPv4 only; total TCP connect and NATS handshake share a deadline.
+pub fn Connect(address: string, limit: int32, timeoutMs: int32) -> Client {
+    if (!ValidLimit(limit) || limit == 0 || !ValidTimeout(timeoutMs)) { return FailedClient("invalid limits"); }
+    var deadline = Time.NowUs()+(timeoutMs as int64)*1000;
+    var socket = Net.TryTcpOpen(address, timeoutMs);
+    if (socket <= 0) { return FailedClient("connect failed"); }
+    return HandshakeUntil(socket, limit, timeoutMs, deadline);
+}
+fn PublishUntil(client: Client, subject: string, reply: string, payload: bytes) -> bool {
     if (!client.Ready) { return false; }
     var frame = EncodePublish(subject, reply, payload, client.Limit);
     if (!frame.Ok) { return false; }
-    if (!SendExact(client.Socket, frame.Data)) { Close(client); return false; }
+    if (!SendExact(client, frame.Data)) { Close(client); return false; }
     return true;
 }
-pub fn Subscribe(client: Client, subject: string, group: string, sid: int64) -> bool {
+fn SubscribeUntil(client: Client, subject: string, group: string, sid: int64) -> bool {
     if (!client.Ready) { return false; }
     var command = EncodeSubscribe(subject, group, sid);
     if (command == "") { return false; }
@@ -238,14 +304,14 @@ pub fn Subscribe(client: Client, subject: string, group: string, sid: int64) -> 
     client.Subscriptions += 1;
     return true;
 }
-pub fn Unsubscribe(client: Client, sid: int64, maxMessages: int32) -> bool {
+fn UnsubscribeUntil(client: Client, sid: int64, maxMessages: int32) -> bool {
     if (!client.Ready) { return false; }
     var command = EncodeUnsubscribe(sid, maxMessages);
     if (command == "") { return false; }
     if (!SendLine(client, command)) { Close(client); return false; }
     return true;
 }
-pub fn Receive(client: Client) -> Message {
+fn ReceiveUntil(client: Client) -> Message {
     if (!client.Ready) { return ErrorMessage("client not ready"); }
     var i: int32 = 0;
     while (i < 32) {
@@ -259,12 +325,26 @@ pub fn Receive(client: Client) -> Message {
     }
     Close(client); return ErrorMessage("unexpected or excessive control messages");
 }
+pub fn Publish(client: Client, subject: string, reply: string, payload: bytes) -> bool {
+    Begin(client); return PublishUntil(client, subject, reply, payload);
+}
+pub fn Subscribe(client: Client, subject: string, group: string, sid: int64) -> bool {
+    Begin(client); return SubscribeUntil(client, subject, group, sid);
+}
+pub fn Unsubscribe(client: Client, sid: int64, maxMessages: int32) -> bool {
+    Begin(client); return UnsubscribeUntil(client, sid, maxMessages);
+}
+pub fn Receive(client: Client) -> Message {
+    Begin(client); return ReceiveUntil(client);
+}
 // Dedicated connection only, one caller-supplied unique inbox per request. The server auto-unsubscribes after one response.
 pub fn Request(client: Client, subject: string, inbox: string, payload: bytes) -> Message {
     if (!client.Ready || client.Subscriptions != 0 || !IsSubject(inbox, false) || !EncodePublish(subject, inbox, payload, client.Limit).Ok) { return ErrorMessage("invalid request or non-dedicated client"); }
-    if (!Subscribe(client, inbox, "", 1) || !Unsubscribe(client, 1, 1) || !Publish(client, subject, inbox, payload)) { Close(client); return ErrorMessage("request send failed"); }
-    var message = Receive(client);
-    if (!message.Ok || message.SubscriptionId != 1 || message.Subject != inbox) { Close(client); return ErrorMessage("invalid response"); }
+    Begin(client);
+    if (!SubscribeUntil(client, inbox, "", 1) || !UnsubscribeUntil(client, 1, 1) || !PublishUntil(client, subject, inbox, payload)) { Close(client); return ErrorMessage(ErrorFor(client, "request send failed")); }
+    var message = ReceiveUntil(client);
+    if (!message.Ok) { Close(client); return message; }
+    if (message.SubscriptionId != 1 || message.Subject != inbox) { Close(client); return ErrorMessage("invalid response"); }
     client.Subscriptions = 0;
     return message;
 }

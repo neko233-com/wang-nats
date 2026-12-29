@@ -6,7 +6,8 @@
 - [ ] Real broker interop (Core NATS) and partial transport/reset tests.
 - [x] Buffered receive loop with exact payload boundaries and retained carry.
 - [ ] Asynchronous dispatch, reconnection and limits.
-- [ ] Recoverable I/O error surface, absolute deadlines, deterministic cleanup.
+- [x] Recoverable IPv4 connect and nonblocking bounded I/O, monotonic operation deadlines, close on detected I/O failure.
+- [ ] DNS/IPv6, generalized host-error cleanup, idle polling without closing, asynchronous cancellation.
 - [ ] TLS, credential-based auth, NKeys, JWT and secure defaults.
 - [ ] Headers and JetStream API.
 - [ ] Linux x64 and Windows validation.

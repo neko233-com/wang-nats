@@ -161,3 +161,83 @@ fn InvalidBufferedDelimiterCloses() {
     Assert(!nats.Receive(client).Ok);
     Net.Close(peer); Net.Close(listener);
 }
+
+@Test
+fn RecoverableConnectAndHandshakeDeadline() {
+    var malformed = nats.Connect("not-an-ipv4:4222", 1024, 50);
+    Assert(!malformed.Ready); Assert(malformed.Closed);
+    AssertEq(malformed.LastError, "connect failed");
+    Assert(nats.Connect("127.0.0.1:4222", 1024, 60001).Closed);
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var address = Net.LocalAddr(listener);
+    var started = Time.NowUs();
+    var expired = nats.Connect(address, 1024, 50);
+    var elapsed = Time.NowUs()-started;
+    Assert(expired.Closed); Assert(!expired.Ready);
+    AssertEq(expired.LastError, "timeout");
+    Assert(elapsed >= 40000 && elapsed < 2000000);
+    Net.Close(listener);
+    var refused = nats.Connect(address, 1024, 50);
+    Assert(refused.Closed);
+    Assert(!refused.Ready);
+}
+
+@Test
+fn PartialMessageDeadlineAndClose() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.TcpSend(peer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\nMSG game.hello 1 4\r\nx");
+    var client = nats.Handshake(socket, 1024, 100);
+    Assert(client.Ready);
+    var started = Time.NowUs();
+    var message = nats.Receive(client);
+    var elapsed = Time.NowUs()-started;
+    Assert(!message.Ok); AssertEq(message.Detail, "timeout");
+    Assert(client.Closed); Assert(!client.Ready);
+    Assert(elapsed >= 80000 && elapsed < 2000000);
+    nats.Close(client);
+    Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn RequestTimeoutNoReplay() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer, 1500);
+    Net.TcpSend(peer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\n");
+    var client = nats.Handshake(socket, 1024, 100);
+    Assert(client.Ready);
+    var started = Time.NowUs();
+    var message = nats.Request(client, "game.join", "_INBOX.1", b"hello");
+    var elapsed = Time.NowUs()-started;
+    Assert(!message.Ok); AssertEq(message.Detail, "timeout");
+    Assert(client.Closed);
+    Assert(elapsed >= 80000 && elapsed < 2000000);
+    var input = "";
+    while (true) {
+        var next = Net.TcpRecv(peer, 1024);
+        if (next == "") { break; }
+        input = input+next;
+    }
+    Assert(input.Contains("SUB _INBOX.1 1\r\nUNSUB 1 1\r\nPUB game.join _INBOX.1 5\r\nhello\r\n"));
+    AssertEq(input.Split("PUB game.join").Len(), 2);
+    Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn TruncatedPeerCloseIsRecoverable() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.TcpSend(peer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\n");
+    var client = nats.Handshake(socket, 1024, 1500);
+    Assert(client.Ready);
+    Net.TcpSend(peer, "MSG game.hello 1 4\r\nx");
+    Net.Close(peer);
+    var received = nats.Receive(client);
+    Assert(!received.Ok); Assert(client.Closed);
+    Assert(received.Detail.Contains("connection closed"));
+    Net.Close(listener);
+}

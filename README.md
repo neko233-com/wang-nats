@@ -6,7 +6,7 @@ protocol subset, not a production-complete NATS driver.
 
 ## Use
 
-Install Wang 1.0.9 or above. Import this package from your project using a Git
+Use a current Wang compiler with the recoverable TCP window, polling and monotonic clock APIs. Import this package from your project using a Git
 dependency pinned to a reviewed commit, or check out alongside your project.
 
 ```wang
@@ -43,9 +43,19 @@ authentication credentials, NKey/JWT, headers, HMSG, JetStream, reconnect,
 async dispatch or production backpressure yet. If INFO explicitly requires TLS
 or authentication, we close before writing CONNECT. Optional TLS is not
 negotiated; the caller must choose the plaintext endpoint explicitly.
-Transport/API errors may trap through Wang Net or JSON rather than return a
-recoverable result; socket I/O timeouts do not bound initial TCP connection or
-total operation duration. No claim of fault-tolerance against malicious peers.
+The synchronous client uses recoverable nonblocking socket reads/writes and
+readiness polling. `Connect` now accepts numeric IPv4:port only (no DNS or
+IPv6), with a 1–60000 ms total TCP-connect and handshake deadline. `Handshake`
+takes ownership of an existing valid connected socket. Each public operation
+has its own absolute monotonic deadline; `Request` shares one deadline across
+SUB, UNSUB, PUB, PING/PONG processing and response. Read/timeout/partial framing
+faults close the client. A publish might have reached the peer before failure;
+no automatic replay. An idle `Receive` deadline closes the connection, not
+an idle poll that may safely retain it. The caller can inspect `LastError`
+for socket failures and message detail for receive failures; invalid caller
+ownership or OS setup failure may still trap in the underlying Net API.
+Do not call raw Net APIs on the client-owned socket. No DNS, arbitrary
+host-error recovery or malicious-peer fault-tolerance claim.
 The socket reader uses a fixed 8 KiB carry buffer, preserving pipelined control
 lines and binary bodies. Large bodies read directly into their owned destination
 after draining buffered bytes; malformed delimiters close the client.
@@ -72,3 +82,11 @@ compiler and upcoming const/var migration.
 Protocol reference: [NATS client protocol](https://docs.nats.io/reference/protocols/client).
 
 MIT license.
+
+## Transport deadline receipt (2026-12-29)
+
+Current Mac arm64 compiler: strict VM/native 14/14 each. Actual loopback TCP
+verified refused/invalid-address connect recovery, no-INFO handshake timeout,
+partial body timeout, request deadline with exactly one PUB, peer-close
+recovery and fail-closed client state. No real broker, TLS, scheduler or
+Linux/Windows acceptance.
