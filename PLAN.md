@@ -10,6 +10,7 @@
 - [ ] DNS/IPv6, generalized host-error cleanup, idle polling without closing, asynchronous cancellation.
 - [ ] TLS, credential-based auth, NKeys, JWT and secure defaults.
 - [x] Bounded publisher-only PING/PONG flush barrier and close; no replay.
-- [ ] Subscription identity/accounting, in-flight message drain and reconnect.
+- [x] Bounded subscription identity/accounting, wildcard checks, absolute message limits and increasing dedicated request SIDs.
+- [ ] Graceful in-flight message drain, asynchronous dispatch and reconnect.
 - [ ] Headers and JetStream API.
 - [ ] Linux x64 and Windows validation.

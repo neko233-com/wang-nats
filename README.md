@@ -96,8 +96,8 @@ Linux/Windows acceptance.
 `Flush(client)` sends PING and waits within the operation deadline for ordered
 PONG from a trusted Core NATS server; handles its PING and +OK meanwhile. The
 operation is restricted to a publisher-only connection (or completed dedicated
-requests), and an active subscription is rejected before sending PING to avoid
-dropping incoming messages. `FlushAndClose` always closes the owned connection,
+requests), and a connection that has ever used public subscriptions is rejected before
+sending PING to avoid dropping potentially in-flight incoming messages. `FlushAndClose` always closes the owned connection,
 including on failure. On a conforming real broker PONG confirms the server
 processed preceding commands on this connection, **not** subscriber delivery,
 JetStream durability or persistence. No automatic retransmission.
@@ -106,3 +106,27 @@ Current Mac arm64 compiler: focused strict VM/native 16/16 each. Local TCP
 fake peer tests confirm exact PUB/PING/PONG wire ordering, timeout closes,
 no duplicate PUB, and subscription guard. The fixture prequeues a PONG; no
 real broker or broker-side durability claim.
+
+## Subscription identity and lifecycle (2026-12-29)
+
+- A client tracks at most 4,096 active subscriptions. Public SIDs must be
+  strictly increasing positive Int32-range integers; old IDs cannot be reused
+  within the connection, even after UNSUB. Dedicated requests generate their
+  own increasing SIDs; callers still choose a unique reply inbox.
+- `Unsubscribe(sid, maxMessages)` validates that the SID is active. Nonzero
+  `maxMessages` is an absolute total delivery limit since SUB, not an additional
+  quota. It cannot be increased after being set. Delivery at the limit removes
+  local state; zero cancels immediately. Unknown IDs fail without sending.
+- Incoming MSG is checked against the active SID and literal/wildcard subject
+  pattern; a nonmatching or late cancelled SID closes the connection with an
+  explicit error rather than delivering the wrong payload or silently dropping
+  it. This intentionally conservative subset does not drain in-flight messages
+  during cancellation. Dedicated Request and Flush refuse a connection that
+  has ever used public subscriptions. Fields are single-owner internal state,
+  not a hostile-caller trust boundary.
+
+Current Mac arm64 compiler: strict VM/native 19/19 each. Real local TCP fake
+peer fixtures exercise ID reuse rejection, absolute delivery count, wildcard
+matching, mismatches, cancellation and successive dedicated request IDs. No
+actual NATS broker, reconnect, concurrent dispatch or distributed delivery
+guarantee. The active count limit is a source guard, not a load benchmark.
