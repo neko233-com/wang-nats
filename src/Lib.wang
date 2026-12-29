@@ -105,6 +105,10 @@ class Subscription {
     Delivered: int64;
     Maximum: int32;
 }
+class ReadBlock {
+    Ok:bool;
+    Data:bytes;
+}
 pub class Client {
     Socket: int64;
     Limit: int32;
@@ -121,171 +125,325 @@ pub class Client {
     DeadlineUs: int64;
     Poll: bytes;
     LastError: string;
-}
-pub fn Close(client: Client) -> void {
-    if (!client.Closed) {
-        Net.Close(client.Socket);
-        client.Closed = true; client.Ready = false;
-        client.Active.Clear(); client.Subscriptions = 0;
+
+    fn Close() -> void {
+        if (!self.Closed) {
+            Net.Close(self.Socket);
+            self.Closed = true; self.Ready = false;
+            self.Active.Clear(); self.Subscriptions = 0;
+        }
+    }
+
+    fn Begin() {
+        self.DeadlineUs = Time.NowUs() + (self.TimeoutMs as int64) * 1000;
+        self.LastError = "";
+    }
+
+    fn WithinDeadline() -> bool {
+        if (Time.NowUs() < self.DeadlineUs) { return true; }
+        self.LastError = "timeout";
+        return false;
+    }
+
+    fn WaitReady(interest: int32) -> bool {
+        self.Poll[8] = interest;
+        while (self.WithinDeadline()) {
+            var remaining = self.DeadlineUs - Time.NowUs();
+            if (remaining <= 0) { break; }
+            var millis = Math.Imin(1000, (remaining+999)/1000) as int32;
+            var ready = Net.TcpPoll(self.Poll, 0, 1, millis);
+            if (ready < 0) { self.LastError = "poll failed"; return false; }
+            if (ready > 0) {
+                // Retry the operation itself on terminal readiness to observe EOF or error.
+                // If the requested bit is absent and no more data is readable, fail closed.
+                var mask = self.Poll[12];
+                if (mask >= 4 && (mask % (interest*2)) < interest) {
+                    self.LastError = "connection closed"; return false;
+                }
+                return self.WithinDeadline();
+            }
+        }
+        self.LastError = "timeout";
+        return false;
+    }
+
+    fn ErrorFor(fallback: string) -> string {
+        if (self.LastError != "") { return self.LastError; }
+        return fallback;
+    }
+
+    // Refill only after all buffered bytes have been consumed. A single receive
+    // may contain multiple control lines, message bodies and their delimiters.
+    fn Fill() -> bool {
+        if (!self.WithinDeadline()) { return false; }
+        if (self.ReadStart < self.ReadEnd) { return true; }
+        self.ReadStart = 0;
+        self.ReadEnd = 0;
+        while (self.WithinDeadline()) {
+            var got = Net.TryTcpRecvInto(self.Socket, self.ReadBuffer, 0, self.ReadBuffer.Len());
+            if (got == -1) { if (!self.WaitReady(1)) { return false; } continue; }
+            if (got <= 0) { self.LastError = "connection closed or receive failed"; return false; }
+            self.ReadEnd = got as int32;
+            return true;
+        }
+        return false;
+    }
+
+    fn ReadByte() -> int32 {
+        if (!self.Fill()) { return -1; }
+        var value = self.ReadBuffer[self.ReadStart] as int32;
+        self.ReadStart += 1;
+        return value;
+    }
+
+    fn ReadExact(count: int32) -> ReadBlock {
+        var buffer = Bytes.New(count);
+        var offset: int32 = 0;
+        while (offset < buffer.Len()) {
+            if (!self.WithinDeadline()) { return new ReadBlock { Ok:false, Data:buffer }; }
+            if (self.ReadStart >= self.ReadEnd) {
+                // Payload bytes already have an owned destination; avoid another copy.
+                var got = Net.TryTcpRecvInto(self.Socket, buffer, offset, buffer.Len()-offset);
+                if (got == -1) { if (!self.WaitReady(1)) { return new ReadBlock { Ok:false, Data:buffer }; } continue; }
+                if (got <= 0) { self.LastError = "connection closed or receive failed"; return new ReadBlock { Ok:false, Data:buffer }; }
+                offset += got as int32;
+            } else {
+                buffer[offset] = self.ReadBuffer[self.ReadStart];
+                self.ReadStart += 1;
+                offset += 1;
+            }
+        }
+        return new ReadBlock { Ok:true, Data:buffer };
+    }
+
+    fn SendExact(data: bytes) -> bool {
+        var offset: int32 = 0;
+        while (offset < data.Len()) {
+            if (!self.WithinDeadline()) { return false; }
+            var got = Net.TryTcpSendWindow(self.Socket, data, offset, data.Len()-offset);
+            if (got == -1) { if (!self.WaitReady(2)) { return false; } continue; }
+            if (got <= 0) { self.LastError = "send failed"; return false; }
+            offset += got as int32;
+        }
+        return true;
+    }
+
+    fn ReadFrame() -> Message {
+        var line = Bytes.New(8192);
+        var used: int32 = 0;
+        var ended = false;
+        while (used <= line.Len()) {
+            var value = self.ReadByte();
+            if (value < 0) { return ErrorMessage(self.ErrorFor("truncated control")); }
+            if (value == 13) {
+                if (self.ReadByte() != 10) { return ErrorMessage(self.ErrorFor("invalid CRLF")); }
+                ended = true; break;
+            }
+            if (used == line.Len()) { break; }
+            if (value < 32 || value > 126) { return ErrorMessage("unsupported control byte"); }
+            line[used] = value; used += 1;
+        }
+        if (!ended) { return ErrorMessage("control too long"); }
+        var frame = DecodeControl(line.Slice(0, used).AsString(), self.Limit);
+        if (!frame.Ok || frame.Kind != "MSG") { return frame; }
+        var payload = self.ReadExact(frame.Length);
+        if (!payload.Ok) { return ErrorMessage(self.ErrorFor("truncated message or invalid delimiter")); }
+        var delimiter = self.ReadExact(2);
+        if (!delimiter.Ok || delimiter.Data[0] != 13 || delimiter.Data[1] != 10) {
+            return ErrorMessage(self.ErrorFor("truncated message or invalid delimiter"));
+        }
+        frame.Data = payload.Data;
+        return frame;
+    }
+
+    fn SendLine(text: string) -> bool {
+        return self.SendExact(text.AsBytes());
+    }
+
+    fn PublishUntil(subject: string, reply: string, payload: bytes) -> bool {
+        if (!self.Ready) { return false; }
+        var frame = EncodePublish(subject, reply, payload, self.Limit);
+        if (!frame.Ok) { return false; }
+        if (!self.SendExact(frame.Data)) { self.Close(); return false; }
+        return true;
+    }
+
+    fn FindSubscription(sid: int64) -> int32 {
+        for i in 0..self.Active.Len() {
+            if (self.Active.Get(i).Id == sid) { return i; }
+        }
+        return -1;
+    }
+
+    fn DropSubscription(index: int32) {
+        self.Active.RemoveAt(index);
+        self.Subscriptions = self.Active.Len();
+    }
+
+    fn SubscribeUntil(subject: string, group: string, sid: int64) -> bool {
+        if (!self.Ready || self.Active.Len() >= 4096 || sid <= self.HighestSid) { return false; }
+        var command = EncodeSubscribe(subject, group, sid);
+        if (command == "") { return false; }
+        if (!self.SendLine(command)) { self.Close(); return false; }
+        self.Active.Push(new Subscription { Id: sid, Pattern: subject, Delivered: 0, Maximum: 0 });
+        self.HighestSid = sid;
+        self.Subscriptions = self.Active.Len();
+        return true;
+    }
+
+    fn UnsubscribeUntil(sid: int64, maxMessages: int32) -> bool {
+        if (!self.Ready) { return false; }
+        var index = self.FindSubscription(sid);
+        if (index < 0) { return false; }
+        var command = EncodeUnsubscribe(sid, maxMessages);
+        if (command == "") { return false; }
+        var subscription = self.Active.Get(index);
+        // Once an absolute max-message count was sent, do not raise it; the
+        // server might already have removed the subscription.
+        if (subscription.Maximum > 0 && maxMessages > subscription.Maximum) { return false; }
+        if (!self.SendLine(command)) { self.Close(); return false; }
+        if (maxMessages == 0 || subscription.Delivered >= (maxMessages as int64)) {
+            self.DropSubscription(index);
+        } else {
+            subscription.Maximum = maxMessages;
+        }
+        return true;
+    }
+
+    fn Deliver(event: Message) -> string {
+        var index = self.FindSubscription(event.SubscriptionId);
+        if (index < 0) { self.Close(); return "unexpected subscription id"; }
+        var subscription = self.Active.Get(index);
+        if (!SubscriptionMatches(subscription.Pattern, event.Subject)) {
+            self.Close(); return "subject does not match subscription";
+        }
+        if (subscription.Delivered == 9223372036854775807) {
+            self.Close(); return "subscription counter exhausted";
+        }
+        subscription.Delivered += 1;
+        if (subscription.Maximum > 0 && subscription.Delivered >= (subscription.Maximum as int64)) {
+            self.DropSubscription(index);
+        }
+        return "";
+    }
+
+    fn ReceiveUntil() -> Message {
+        if (!self.Ready) { return ErrorMessage("client not ready"); }
+        var i: int32 = 0;
+        while (i < 32) {
+            var event = self.ReadFrame();
+            if (!event.Ok) { self.Close(); return event; }
+            if (event.Kind == "MSG") {
+                const error = self.Deliver(event);
+                if (error != "") { return ErrorMessage(error); }
+                return event;
+            }
+            if (event.Kind == "PING") {
+                if (!self.SendLine("PONG\r\n")) { break; }
+            } else if (event.Kind != "PONG" && event.Kind != "+OK") { break; }
+            i += 1;
+        }
+        self.Close(); return ErrorMessage("unexpected or excessive control messages");
+    }
+
+    fn Publish(subject: string, reply: string, payload: bytes) -> bool {
+        self.Begin(); return self.PublishUntil(subject, reply, payload);
+    }
+
+    fn Subscribe(subject: string, group: string, sid: int64) -> bool {
+        self.Begin();
+        var ok = self.SubscribeUntil(subject, group, sid);
+        if (ok) { self.UsedForSubscriptions = true; }
+        return ok;
+    }
+
+    fn Unsubscribe(sid: int64, maxMessages: int32) -> bool {
+        self.Begin(); return self.UnsubscribeUntil(sid, maxMessages);
+    }
+
+    fn Receive() -> Message {
+        self.Begin(); return self.ReceiveUntil();
+    }
+
+    fn Flush() -> bool {
+        if (!self.Ready || self.Subscriptions != 0 || self.UsedForSubscriptions) { return false; }
+        self.Begin();
+        if (!self.SendLine("PING\r\n")) { self.Close(); return false; }
+        var count: int32 = 0;
+        while (count < 32) {
+            var event = self.ReadFrame();
+            if (!event.Ok) { self.LastError = event.Detail; self.Close(); return false; }
+            if (event.Kind == "PONG") { return true; }
+            if (event.Kind == "PING") {
+                if (!self.SendLine("PONG\r\n")) { self.Close(); return false; }
+            } else if (event.Kind != "+OK") {
+                self.LastError = "unexpected flush response"; self.Close(); return false;
+            }
+            count += 1;
+        }
+        self.LastError = "excessive flush control messages";
+        self.Close(); return false;
+    }
+
+    fn FlushAndClose() -> bool {
+        var ok = self.Flush();
+        self.Close();
+        return ok;
+    }
+
+    fn Request(subject: string, inbox: string, payload: bytes) -> Message {
+        if (!self.Ready || self.Subscriptions != 0 || self.UsedForSubscriptions || self.HighestSid >= 2147483647 || !IsSubject(inbox, false) || !EncodePublish(subject, inbox, payload, self.Limit).Ok) { return ErrorMessage("invalid request or non-dedicated client"); }
+        self.Begin();
+        var sid = self.HighestSid + 1;
+        if (!self.SubscribeUntil(inbox, "", sid) || !self.UnsubscribeUntil(sid, 1) || !self.PublishUntil(subject, inbox, payload)) { self.Close(); return ErrorMessage(self.ErrorFor("request send failed")); }
+        var message = self.ReceiveUntil();
+        if (!message.Ok) { self.Close(); return message; }
+        if (message.SubscriptionId != sid || message.Subject != inbox) { self.Close(); return ErrorMessage("invalid response"); }
+        return message;
     }
 }
+
 fn ValidTimeout(timeoutMs: int32) -> bool { return timeoutMs >= 1 && timeoutMs <= 60000; }
 fn FailedClient(reason: string) -> Client {
     return new Client { Socket: -1, Limit: 0, Ready: false, Closed: true, Subscriptions: 0, Active: List.New(), HighestSid: 0, UsedForSubscriptions: false, ReadBuffer: Bytes.New(0), ReadStart: 0, ReadEnd: 0, TimeoutMs: 0, DeadlineUs: 0, Poll: Bytes.New(0), LastError: reason };
 }
-fn Begin(client: Client) {
-    client.DeadlineUs = Time.NowUs() + (client.TimeoutMs as int64) * 1000;
-    client.LastError = "";
-}
-fn WithinDeadline(client: Client) -> bool {
-    if (Time.NowUs() < client.DeadlineUs) { return true; }
-    client.LastError = "timeout";
-    return false;
-}
-fn WaitReady(client: Client, interest: int32) -> bool {
-    client.Poll[8] = interest;
-    while (WithinDeadline(client)) {
-        var remaining = client.DeadlineUs - Time.NowUs();
-        if (remaining <= 0) { break; }
-        var millis = Math.Imin(1000, (remaining+999)/1000) as int32;
-        var ready = Net.TcpPoll(client.Poll, 0, 1, millis);
-        if (ready < 0) { client.LastError = "poll failed"; return false; }
-        if (ready > 0) {
-            // Retry the operation itself on terminal readiness to observe EOF or error.
-            // If the requested bit is absent and no more data is readable, fail closed.
-            var mask = client.Poll[12];
-            if (mask >= 4 && (mask % (interest*2)) < interest) {
-                client.LastError = "connection closed"; return false;
-            }
-            return WithinDeadline(client);
-        }
-    }
-    client.LastError = "timeout";
-    return false;
-}
-fn ReceiveWindow(client: Client, buffer: bytes, start: int32, count: int32) -> int32 {
-    while (WithinDeadline(client)) {
-        var got = Net.TryTcpRecvInto(client.Socket, buffer, start, count);
-        if (got == -1) { if (!WaitReady(client, 1)) { return -2; } continue; }
-        if (got <= 0) { client.LastError = "connection closed or receive failed"; return -2; }
-        return got as int32;
-    }
-    return -2;
-}
-fn ErrorFor(client: Client, fallback: string) -> string {
-    if (client.LastError != "") { return client.LastError; }
-    return fallback;
-}
-// Refill only after all buffered bytes have been consumed. A single receive
-// may contain multiple control lines, message bodies and their delimiters.
-fn Fill(client: Client) -> bool {
-    if (!WithinDeadline(client)) { return false; }
-    if (client.ReadStart < client.ReadEnd) { return true; }
-    client.ReadStart = 0;
-    client.ReadEnd = 0;
-    var got = ReceiveWindow(client, client.ReadBuffer, 0, client.ReadBuffer.Len());
-    if (got <= 0) { return false; }
-    client.ReadEnd = got as int32;
-    return true;
-}
-fn ReadByte(client: Client) -> int32 {
-    if (!Fill(client)) { return -1; }
-    var value = client.ReadBuffer[client.ReadStart] as int32;
-    client.ReadStart += 1;
-    return value;
-}
-fn ReadExact(client: Client, buffer: bytes) -> bool {
-    var offset: int32 = 0;
-    while (offset < buffer.Len()) {
-        if (!WithinDeadline(client)) { return false; }
-        if (client.ReadStart >= client.ReadEnd) {
-            // Payload bytes already have an owned destination; avoid another copy.
-            var got = ReceiveWindow(client, buffer, offset, buffer.Len()-offset);
-            if (got <= 0) { return false; }
-            offset += got as int32;
-        } else {
-            buffer[offset] = client.ReadBuffer[client.ReadStart];
-            client.ReadStart += 1;
-            offset += 1;
-        }
-    }
-    return true;
-}
-fn SendExact(client: Client, data: bytes) -> bool {
-    var offset: int32 = 0;
-    while (offset < data.Len()) {
-        if (!WithinDeadline(client)) { return false; }
-        var got = Net.TryTcpSendWindow(client.Socket, data, offset, data.Len()-offset);
-        if (got == -1) { if (!WaitReady(client, 2)) { return false; } continue; }
-        if (got <= 0) { client.LastError = "send failed"; return false; }
-        offset += got as int32;
-    }
-    return true;
-}
-fn ReadFrame(client: Client) -> Message {
-    var line = Bytes.New(8192);
-    var used: int32 = 0;
-    var ended = false;
-    while (used <= line.Len()) {
-        var value = ReadByte(client);
-        if (value < 0) { return ErrorMessage(ErrorFor(client, "truncated control")); }
-        if (value == 13) {
-            if (ReadByte(client) != 10) { return ErrorMessage(ErrorFor(client, "invalid CRLF")); }
-            ended = true; break;
-        }
-        if (used == line.Len()) { break; }
-        if (value < 32 || value > 126) { return ErrorMessage("unsupported control byte"); }
-        line[used] = value; used += 1;
-    }
-    if (!ended) { return ErrorMessage("control too long"); }
-    var frame = DecodeControl(line.Slice(0, used).AsString(), client.Limit);
-    if (!frame.Ok || frame.Kind != "MSG") { return frame; }
-    frame.Data = Bytes.New(frame.Length);
-    var delimiter = Bytes.New(2);
-    if (!ReadExact(client, frame.Data) || !ReadExact(client, delimiter) || delimiter[0] != 13 || delimiter[1] != 10) {
-        return ErrorMessage(ErrorFor(client, "truncated message or invalid delimiter"));
-    }
-    return frame;
-}
-fn SendLine(client: Client, text: string) -> bool {
-    return SendExact(client, text.AsBytes());
-}
+
 // Takes ownership of an already opened TCP socket; validates capabilities before CONNECT.
 fn HandshakeUntil(socket: int64, limit: int32, timeoutMs: int32, deadlineUs: int64) -> Client {
     if (socket <= 0) { return FailedClient("invalid socket"); }
     var client = new Client { Socket: socket, Limit: limit, Ready: false, Closed: false, Subscriptions: 0, Active: List.New(), HighestSid: 0, UsedForSubscriptions: false, ReadBuffer: Bytes.New(8192), ReadStart: 0, ReadEnd: 0, TimeoutMs: timeoutMs, DeadlineUs: deadlineUs, Poll: Bytes.New(16), LastError: "" };
-    if (!ValidLimit(limit) || limit == 0 || !ValidTimeout(timeoutMs)) { client.LastError = "invalid limits"; Close(client); return client; }
+    if (!ValidLimit(limit) || limit == 0 || !ValidTimeout(timeoutMs)) { client.LastError = "invalid limits"; client.Close(); return client; }
     var handle = socket;
     for i in 0..8 { client.Poll[i] = (handle%256) as int32; handle = handle/256; }
     Net.TcpSetNonblocking(socket, true);
-    var info = ReadFrame(client);
-    if (!info.Ok || info.Kind != "INFO") { Close(client); return client; }
+    var info = client.ReadFrame();
+    if (!info.Ok || info.Kind != "INFO") { client.Close(); return client; }
     var raw = info.Detail.AsBytes();
-    if (!jsonwire.scan_window(raw, 0, raw.Len(), 8192, 16, 1024).ok) { Close(client); return client; }
+    if (!jsonwire.scan_window(raw, 0, raw.Len(), 8192, 16, 1024).ok) { client.Close(); return client; }
     var settings = Json.Parse(info.Detail);
-    if (Json.Type(settings) != "object") { Close(client); return client; }
+    if (Json.Type(settings) != "object") { client.Close(); return client; }
     if ((Json.Has(settings, "tls_required") && Json.Type(Json.Get(settings, "tls_required")) != "bool") ||
         (Json.Has(settings, "ssl_required") && Json.Type(Json.Get(settings, "ssl_required")) != "bool") ||
         (Json.Has(settings, "auth_required") && Json.Type(Json.Get(settings, "auth_required")) != "bool") ||
-        Json.Type(Json.Get(settings, "max_payload")) != "int") { Close(client); return client; }
+        Json.Type(Json.Get(settings, "max_payload")) != "int") { client.Close(); return client; }
     if ((Json.Has(settings, "tls_required") && Json.AsBool(Json.Get(settings, "tls_required"))) ||
         (Json.Has(settings, "ssl_required") && Json.AsBool(Json.Get(settings, "ssl_required"))) ||
         (Json.Has(settings, "auth_required") && Json.AsBool(Json.Get(settings, "auth_required"))) ||
-        Json.Has(settings, "nonce") || !Json.Has(settings, "max_payload")) { Close(client); return client; }
+        Json.Has(settings, "nonce") || !Json.Has(settings, "max_payload")) { client.Close(); return client; }
     var serverLimit = Json.AsI64(Json.Get(settings, "max_payload"));
-    if (serverLimit <= 0) { Close(client); return client; }
+    if (serverLimit <= 0) { client.Close(); return client; }
     if (serverLimit < limit) { client.Limit = serverLimit as int32; }
-    if (!SendLine(client, r#"CONNECT {"verbose":false,"pedantic":true,"tls_required":false,"lang":"wang","version":"0.1.0","protocol":0,"headers":false}"# + "\r\nPING\r\n")) { Close(client); return client; }
+    if (!client.SendLine(r#"CONNECT {"verbose":false,"pedantic":true,"tls_required":false,"lang":"wang","version":"0.1.0","protocol":0,"headers":false}"# + "\r\nPING\r\n")) { client.Close(); return client; }
     var i: int32 = 0;
     while (i < 32) {
-        var event = ReadFrame(client);
+        var event = client.ReadFrame();
         if (!event.Ok) { break; }
         if (event.Kind == "PONG") { client.Ready = true; return client; }
-        if (event.Kind == "PING") { if (!SendLine(client, "PONG\r\n")) { break; } }
+        if (event.Kind == "PING") { if (!client.SendLine("PONG\r\n")) { break; } }
         else if (event.Kind != "+OK") { break; }
         i += 1;
     }
-    Close(client); return client;
+    client.Close(); return client;
 }
 // Caller transfers a valid connected socket. Subsequent operations each receive one timeout.
 pub fn Handshake(socket: int64, limit: int32, timeoutMs: int32) -> Client {
@@ -299,23 +457,7 @@ pub fn Connect(address: string, limit: int32, timeoutMs: int32) -> Client {
     if (socket <= 0) { return FailedClient("connect failed"); }
     return HandshakeUntil(socket, limit, timeoutMs, deadline);
 }
-fn PublishUntil(client: Client, subject: string, reply: string, payload: bytes) -> bool {
-    if (!client.Ready) { return false; }
-    var frame = EncodePublish(subject, reply, payload, client.Limit);
-    if (!frame.Ok) { return false; }
-    if (!SendExact(client, frame.Data)) { Close(client); return false; }
-    return true;
-}
-fn FindSubscription(client: Client, sid: int64) -> int32 {
-    for i in 0..client.Active.Len() {
-        if (client.Active.Get(i).Id == sid) { return i; }
-    }
-    return -1;
-}
-fn DropSubscription(client: Client, index: int32) {
-    client.Active.RemoveAt(index);
-    client.Subscriptions = client.Active.Len();
-}
+
 fn SubscriptionMatches(pattern: string, subject: string) -> bool {
     var tokens = pattern.Split(".");
     var parts = subject.Split(".");
@@ -328,115 +470,40 @@ fn SubscriptionMatches(pattern: string, subject: string) -> bool {
     }
     return index == parts.Len();
 }
-fn SubscribeUntil(client: Client, subject: string, group: string, sid: int64) -> bool {
-    if (!client.Ready || client.Active.Len() >= 4096 || sid <= client.HighestSid) { return false; }
-    var command = EncodeSubscribe(subject, group, sid);
-    if (command == "") { return false; }
-    if (!SendLine(client, command)) { Close(client); return false; }
-    client.Active.Push(new Subscription { Id: sid, Pattern: subject, Delivered: 0, Maximum: 0 });
-    client.HighestSid = sid;
-    client.Subscriptions = client.Active.Len();
-    return true;
+
+pub fn Close(client: Client) -> void {
+    client.Close();
 }
-fn UnsubscribeUntil(client: Client, sid: int64, maxMessages: int32) -> bool {
-    if (!client.Ready) { return false; }
-    var index = FindSubscription(client, sid);
-    if (index < 0) { return false; }
-    var command = EncodeUnsubscribe(sid, maxMessages);
-    if (command == "") { return false; }
-    var subscription = client.Active.Get(index);
-    // Once an absolute max-message count was sent, do not raise it; the
-    // server might already have removed the subscription.
-    if (subscription.Maximum > 0 && maxMessages > subscription.Maximum) { return false; }
-    if (!SendLine(client, command)) { Close(client); return false; }
-    if (maxMessages == 0 || subscription.Delivered >= (maxMessages as int64)) {
-        DropSubscription(client, index);
-    } else {
-        subscription.Maximum = maxMessages;
-    }
-    return true;
-}
-fn Deliver(client: Client, event: Message) -> Message {
-    var index = FindSubscription(client, event.SubscriptionId);
-    if (index < 0) { Close(client); return ErrorMessage("unexpected subscription id"); }
-    var subscription = client.Active.Get(index);
-    if (!SubscriptionMatches(subscription.Pattern, event.Subject)) {
-        Close(client); return ErrorMessage("subject does not match subscription");
-    }
-    if (subscription.Delivered == 9223372036854775807) {
-        Close(client); return ErrorMessage("subscription counter exhausted");
-    }
-    subscription.Delivered += 1;
-    if (subscription.Maximum > 0 && subscription.Delivered >= (subscription.Maximum as int64)) {
-        DropSubscription(client, index);
-    }
-    return event;
-}
-fn ReceiveUntil(client: Client) -> Message {
-    if (!client.Ready) { return ErrorMessage("client not ready"); }
-    var i: int32 = 0;
-    while (i < 32) {
-        var event = ReadFrame(client);
-        if (!event.Ok) { Close(client); return event; }
-        if (event.Kind == "MSG") { return Deliver(client, event); }
-        if (event.Kind == "PING") {
-            if (!SendLine(client, "PONG\r\n")) { break; }
-        } else if (event.Kind != "PONG" && event.Kind != "+OK") { break; }
-        i += 1;
-    }
-    Close(client); return ErrorMessage("unexpected or excessive control messages");
-}
+
 pub fn Publish(client: Client, subject: string, reply: string, payload: bytes) -> bool {
-    Begin(client); return PublishUntil(client, subject, reply, payload);
+    return client.Publish(subject, reply, payload);
 }
+
 pub fn Subscribe(client: Client, subject: string, group: string, sid: int64) -> bool {
-    Begin(client);
-    var ok = SubscribeUntil(client, subject, group, sid);
-    if (ok) { client.UsedForSubscriptions = true; }
-    return ok;
+    return client.Subscribe(subject, group, sid);
 }
+
 pub fn Unsubscribe(client: Client, sid: int64, maxMessages: int32) -> bool {
-    Begin(client); return UnsubscribeUntil(client, sid, maxMessages);
+    return client.Unsubscribe(sid, maxMessages);
 }
+
 pub fn Receive(client: Client) -> Message {
-    Begin(client); return ReceiveUntil(client);
+    return client.Receive();
 }
+
 // Core NATS PING/PONG confirms processing of preceding commands on this
 // connection only. Not persistence, remote subscriber delivery or durability.
 // Only use publisher-only clients (or completed dedicated requests).
 pub fn Flush(client: Client) -> bool {
-    if (!client.Ready || client.Subscriptions != 0 || client.UsedForSubscriptions) { return false; }
-    Begin(client);
-    if (!SendLine(client, "PING\r\n")) { Close(client); return false; }
-    var count: int32 = 0;
-    while (count < 32) {
-        var event = ReadFrame(client);
-        if (!event.Ok) { client.LastError = event.Detail; Close(client); return false; }
-        if (event.Kind == "PONG") { return true; }
-        if (event.Kind == "PING") {
-            if (!SendLine(client, "PONG\r\n")) { Close(client); return false; }
-        } else if (event.Kind != "+OK") {
-            client.LastError = "unexpected flush response"; Close(client); return false;
-        }
-        count += 1;
-    }
-    client.LastError = "excessive flush control messages";
-    Close(client); return false;
+    return client.Flush();
 }
+
 // Flush then release the owned socket. Always closes; never resends a publish.
 pub fn FlushAndClose(client: Client) -> bool {
-    var ok = Flush(client);
-    Close(client);
-    return ok;
+    return client.FlushAndClose();
 }
+
 // Dedicated connection only, one caller-supplied unique inbox per request. The server auto-unsubscribes after one response.
 pub fn Request(client: Client, subject: string, inbox: string, payload: bytes) -> Message {
-    if (!client.Ready || client.Subscriptions != 0 || client.UsedForSubscriptions || client.HighestSid >= 2147483647 || !IsSubject(inbox, false) || !EncodePublish(subject, inbox, payload, client.Limit).Ok) { return ErrorMessage("invalid request or non-dedicated client"); }
-    Begin(client);
-    var sid = client.HighestSid + 1;
-    if (!SubscribeUntil(client, inbox, "", sid) || !UnsubscribeUntil(client, sid, 1) || !PublishUntil(client, subject, inbox, payload)) { Close(client); return ErrorMessage(ErrorFor(client, "request send failed")); }
-    var message = ReceiveUntil(client);
-    if (!message.Ok) { Close(client); return message; }
-    if (message.SubscriptionId != sid || message.Subject != inbox) { Close(client); return ErrorMessage("invalid response"); }
-    return message;
+    return client.Request(subject, inbox, payload);
 }

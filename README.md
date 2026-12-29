@@ -130,3 +130,11 @@ peer fixtures exercise ID reuse rejection, absolute delivery count, wildcard
 matching, mismatches, cancellation and successive dedicated request IDs. No
 actual NATS broker, reconnect, concurrent dispatch or distributed delivery
 guarantee. The active count limit is a source guard, not a load benchmark.
+
+Strict ownership follow-up: connection state, subscription counters, read
+carry, polling and deadline mutation belong to the single Client owner.
+Payload reads allocate their destination once as owned bytes and deliver the
+same payload without copying on subscription validation. Existing top-level
+API is retained. Strict package and consumer checks pass, 19 affected VM and
+19 native local fixtures pass (including binary carry, deadlines and identity).
+No real NATS broker, TLS, auth or durable delivery test was performed.
