@@ -337,6 +337,34 @@ pub fn Unsubscribe(client: Client, sid: int64, maxMessages: int32) -> bool {
 pub fn Receive(client: Client) -> Message {
     Begin(client); return ReceiveUntil(client);
 }
+// Core NATS PING/PONG confirms processing of preceding commands on this
+// connection only. Not persistence, remote subscriber delivery or durability.
+// Only use publisher-only clients (or completed dedicated requests).
+pub fn Flush(client: Client) -> bool {
+    if (!client.Ready || client.Subscriptions != 0) { return false; }
+    Begin(client);
+    if (!SendLine(client, "PING\r\n")) { Close(client); return false; }
+    var count: int32 = 0;
+    while (count < 32) {
+        var event = ReadFrame(client);
+        if (!event.Ok) { client.LastError = event.Detail; Close(client); return false; }
+        if (event.Kind == "PONG") { return true; }
+        if (event.Kind == "PING") {
+            if (!SendLine(client, "PONG\r\n")) { Close(client); return false; }
+        } else if (event.Kind != "+OK") {
+            client.LastError = "unexpected flush response"; Close(client); return false;
+        }
+        count += 1;
+    }
+    client.LastError = "excessive flush control messages";
+    Close(client); return false;
+}
+// Flush then release the owned socket. Always closes; never resends a publish.
+pub fn FlushAndClose(client: Client) -> bool {
+    var ok = Flush(client);
+    Close(client);
+    return ok;
+}
 // Dedicated connection only, one caller-supplied unique inbox per request. The server auto-unsubscribes after one response.
 pub fn Request(client: Client, subject: string, inbox: string, payload: bytes) -> Message {
     if (!client.Ready || client.Subscriptions != 0 || !IsSubject(inbox, false) || !EncodePublish(subject, inbox, payload, client.Limit).Ok) { return ErrorMessage("invalid request or non-dedicated client"); }

@@ -90,3 +90,19 @@ verified refused/invalid-address connect recovery, no-INFO handshake timeout,
 partial body timeout, request deadline with exactly one PUB, peer-close
 recovery and fail-closed client state. No real broker, TLS, scheduler or
 Linux/Windows acceptance.
+
+## Publisher flush (2026-12-29)
+
+`Flush(client)` sends PING and waits within the operation deadline for ordered
+PONG from a trusted Core NATS server; handles its PING and +OK meanwhile. The
+operation is restricted to a publisher-only connection (or completed dedicated
+requests), and an active subscription is rejected before sending PING to avoid
+dropping incoming messages. `FlushAndClose` always closes the owned connection,
+including on failure. On a conforming real broker PONG confirms the server
+processed preceding commands on this connection, **not** subscriber delivery,
+JetStream durability or persistence. No automatic retransmission.
+
+Current Mac arm64 compiler: focused strict VM/native 16/16 each. Local TCP
+fake peer tests confirm exact PUB/PING/PONG wire ordering, timeout closes,
+no duplicate PUB, and subscription guard. The fixture prequeues a PONG; no
+real broker or broker-side durability claim.

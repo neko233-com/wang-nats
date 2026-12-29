@@ -9,5 +9,7 @@
 - [x] Recoverable IPv4 connect and nonblocking bounded I/O, monotonic operation deadlines, close on detected I/O failure.
 - [ ] DNS/IPv6, generalized host-error cleanup, idle polling without closing, asynchronous cancellation.
 - [ ] TLS, credential-based auth, NKeys, JWT and secure defaults.
+- [x] Bounded publisher-only PING/PONG flush barrier and close; no replay.
+- [ ] Subscription identity/accounting, in-flight message drain and reconnect.
 - [ ] Headers and JetStream API.
 - [ ] Linux x64 and Windows validation.

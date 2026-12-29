@@ -241,3 +241,51 @@ fn TruncatedPeerCloseIsRecoverable() {
     Assert(received.Detail.Contains("connection closed"));
     Net.Close(listener);
 }
+
+@Test
+fn PublisherFlushAndClose() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer, 1500);
+    Net.TcpSend(peer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\n");
+    var client = nats.Handshake(socket, 1024, 100);
+    Assert(client.Ready);
+    Assert(nats.Publish(client, "game.event", "", b"done"));
+    // Fake peer is trusted and sends its ordered acknowledgement; actual broker parity is separate.
+    Net.TcpSend(peer, "PING\r\nPONG\r\n");
+    Assert(nats.FlushAndClose(client));
+    Assert(client.Closed);
+    var input = "";
+    while (true) {
+        var next = Net.TcpRecv(peer, 1024);
+        if (next == "") { break; }
+        input = input+next;
+    }
+    Assert(input.Contains("PUB game.event 4\r\ndone\r\nPING\r\nPONG\r\n"));
+    AssertEq(input.Split("PUB game.event").Len(), 2);
+    Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn FlushTimeoutAndSubscribedRejection() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.TcpSend(peer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\n");
+    var client = nats.Handshake(socket, 1024, 50);
+    Assert(client.Ready);
+    Assert(!nats.Flush(client));
+    AssertEq(client.LastError, "timeout");
+    Assert(client.Closed);
+    Net.Close(peer);
+    var secondSocket = Net.TcpConnect(Net.LocalAddr(listener));
+    var secondPeer = Net.TcpAccept(listener);
+    Net.TcpSend(secondPeer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\n");
+    var second = nats.Handshake(secondSocket, 1024, 50);
+    Assert(second.Ready);
+    Assert(nats.Subscribe(second, "game.>", "", 1));
+    Assert(!nats.Flush(second)); Assert(second.Ready);
+    Assert(!nats.FlushAndClose(second)); Assert(second.Closed);
+    Net.Close(secondPeer); Net.Close(listener);
+}
