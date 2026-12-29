@@ -123,3 +123,41 @@ fn RejectAuthRequirement() {
     AssertEq(Net.TcpRecv(peer, 256), "");
     Net.Close(peer); Net.Close(listener);
 }
+
+@Test
+fn BufferedFrames() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer, 1500);
+    Net.TcpSend(peer, r#"INFO {"max_payload":16384}"# + "\r\nPONG\r\nMSG game.hello 1 0\r\n\r\nPING\r\nMSG game.hello 1 9000\r\n");
+    var large = Bytes.New(9000);
+    large[0] = 255; large[8191] = 13; large[8999] = 42;
+    Net.TcpSendBytes(peer, large);
+    Net.TcpSend(peer, "\r\nMSG game.hello 1 1\r\nx\r\n");
+    var client = nats.Handshake(socket, 16384, 1500);
+    Assert(client.Ready);
+    var first = nats.Receive(client);
+    Assert(first.Ok); AssertEq(first.Data.Len(), 0);
+    var second = nats.Receive(client);
+    Assert(second.Ok); AssertEq(second.Data.Len(), 9000);
+    AssertEq(second.Data[0], 255); AssertEq(second.Data[8191], 13); AssertEq(second.Data[8999], 42);
+    var third = nats.Receive(client);
+    Assert(third.Ok); AssertEq(third.Data.AsString(), "x");
+    nats.Close(client);
+    Net.Close(peer); Net.Close(listener);
+}
+
+@Test
+fn InvalidBufferedDelimiterCloses() {
+    var listener = Net.TcpListen("127.0.0.1:0");
+    var socket = Net.TcpConnect(Net.LocalAddr(listener));
+    var peer = Net.TcpAccept(listener);
+    Net.SetTimeout(peer, 1500);
+    Net.TcpSend(peer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\nMSG game.hello 1 1\r\nx!!MSG game.hello 1 1\r\ny\r\n");
+    var client = nats.Handshake(socket, 1024, 1500);
+    Assert(client.Ready);
+    Assert(!nats.Receive(client).Ok); Assert(client.Closed);
+    Assert(!nats.Receive(client).Ok);
+    Net.Close(peer); Net.Close(listener);
+}

@@ -46,8 +46,17 @@ negotiated; the caller must choose the plaintext endpoint explicitly.
 Transport/API errors may trap through Wang Net or JSON rather than return a
 recoverable result; socket I/O timeouts do not bound initial TCP connection or
 total operation duration. No claim of fault-tolerance against malicious peers.
-Control-line buffering is deliberately simple and currently reads one byte at
-a time; optimize once a stream reader can preserve framing safely.
+The socket reader uses a fixed 8 KiB carry buffer, preserving pipelined control
+lines and binary bodies. Large bodies read directly into their owned destination
+after draining buffered bytes; malformed delimiters close the client.
+
+## Buffered receive receipt (2026-12-29)
+
+Mac Apple Silicon, current Wang debug CLI: strict VM and native 10/10 each.
+Local TCP tests cover coalesced INFO/PONG/MSG/PING wire frames, zero-length and
+9,000-byte binary payloads across the carry boundary, and rejection of malformed
+message delimiters without delivering later frames. No production throughput or
+real-broker claim.
 
 ## Local receipt (2026-12-28)
 

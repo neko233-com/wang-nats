@@ -105,6 +105,9 @@ pub class Client {
     Ready: bool;
     Closed: bool;
     Subscriptions: int32;
+    ReadBuffer: bytes;
+    ReadStart: int32;
+    ReadEnd: int32;
 }
 pub fn Close(client: Client) -> void {
     if (!client.Closed) {
@@ -112,12 +115,36 @@ pub fn Close(client: Client) -> void {
         client.Closed = true; client.Ready = false;
     }
 }
-fn ReadExact(socket: int64, buffer: bytes) -> bool {
+// Refill only after all buffered bytes have been consumed. A single receive
+// may contain multiple control lines, message bodies and their delimiters.
+fn Fill(client: Client) -> bool {
+    if (client.ReadStart < client.ReadEnd) { return true; }
+    client.ReadStart = 0;
+    client.ReadEnd = 0;
+    var got = Net.TcpRecvInto(client.Socket, client.ReadBuffer, 0, client.ReadBuffer.Len());
+    if (got <= 0) { return false; }
+    client.ReadEnd = got as int32;
+    return true;
+}
+fn ReadByte(client: Client) -> int32 {
+    if (!Fill(client)) { return -1; }
+    var value = client.ReadBuffer[client.ReadStart] as int32;
+    client.ReadStart += 1;
+    return value;
+}
+fn ReadExact(client: Client, buffer: bytes) -> bool {
     var offset: int32 = 0;
     while (offset < buffer.Len()) {
-        var got = Net.TcpRecvInto(socket, buffer, offset, buffer.Len()-offset);
-        if (got <= 0) { return false; }
-        offset += got as int32;
+        if (client.ReadStart >= client.ReadEnd) {
+            // Payload bytes already have an owned destination; avoid another copy.
+            var got = Net.TcpRecvInto(client.Socket, buffer, offset, buffer.Len()-offset);
+            if (got <= 0) { return false; }
+            offset += got as int32;
+        } else {
+            buffer[offset] = client.ReadBuffer[client.ReadStart];
+            client.ReadStart += 1;
+            offset += 1;
+        }
     }
     return true;
 }
@@ -132,24 +159,25 @@ fn SendExact(socket: int64, data: bytes) -> bool {
 }
 fn ReadFrame(client: Client) -> Message {
     var line = Bytes.New(8192);
-    var one = Bytes.New(1);
     var used: int32 = 0;
     var ended = false;
-    while (used < line.Len()) {
-        if (!ReadExact(client.Socket, one)) { return ErrorMessage("truncated control"); }
-        if (one[0] == 13) {
-            if (!ReadExact(client.Socket, one) || one[0] != 10) { return ErrorMessage("invalid CRLF"); }
+    while (used <= line.Len()) {
+        var value = ReadByte(client);
+        if (value < 0) { return ErrorMessage("truncated control"); }
+        if (value == 13) {
+            if (ReadByte(client) != 10) { return ErrorMessage("invalid CRLF"); }
             ended = true; break;
         }
-        if (one[0] < 32 || one[0] > 126) { return ErrorMessage("unsupported control byte"); }
-        line[used] = one[0]; used += 1;
+        if (used == line.Len()) { break; }
+        if (value < 32 || value > 126) { return ErrorMessage("unsupported control byte"); }
+        line[used] = value; used += 1;
     }
     if (!ended) { return ErrorMessage("control too long"); }
     var frame = DecodeControl(line.Slice(0, used).AsString(), client.Limit);
     if (!frame.Ok || frame.Kind != "MSG") { return frame; }
     frame.Data = Bytes.New(frame.Length);
     var delimiter = Bytes.New(2);
-    if (!ReadExact(client.Socket, frame.Data) || !ReadExact(client.Socket, delimiter) || delimiter[0] != 13 || delimiter[1] != 10) {
+    if (!ReadExact(client, frame.Data) || !ReadExact(client, delimiter) || delimiter[0] != 13 || delimiter[1] != 10) {
         return ErrorMessage("truncated message or invalid delimiter");
     }
     return frame;
@@ -159,7 +187,7 @@ fn SendLine(client: Client, text: string) -> bool {
 }
 // Takes ownership of an already opened TCP socket; validates capabilities before CONNECT.
 pub fn Handshake(socket: int64, limit: int32, timeoutMs: int32) -> Client {
-    var client = new Client { Socket: socket, Limit: limit, Ready: false, Closed: false, Subscriptions: 0 };
+    var client = new Client { Socket: socket, Limit: limit, Ready: false, Closed: false, Subscriptions: 0, ReadBuffer: Bytes.New(8192), ReadStart: 0, ReadEnd: 0 };
     if (!ValidLimit(limit) || limit == 0 || timeoutMs <= 0) { Close(client); return client; }
     Net.SetTimeout(socket, timeoutMs);
     var info = ReadFrame(client);
@@ -192,7 +220,7 @@ pub fn Handshake(socket: int64, limit: int32, timeoutMs: int32) -> Client {
     Close(client); return client;
 }
 pub fn Connect(address: string, limit: int32, timeoutMs: int32) -> Client {
-    if (!ValidLimit(limit) || limit == 0 || timeoutMs <= 0) { return new Client { Socket: -1, Limit: 0, Ready: false, Closed: true, Subscriptions: 0 }; }
+    if (!ValidLimit(limit) || limit == 0 || timeoutMs <= 0) { return new Client { Socket: -1, Limit: 0, Ready: false, Closed: true, Subscriptions: 0, ReadBuffer: Bytes.New(0), ReadStart: 0, ReadEnd: 0 }; }
     return Handshake(Net.TcpConnect(address), limit, timeoutMs);
 }
 pub fn Publish(client: Client, subject: string, reply: string, payload: bytes) -> bool {
