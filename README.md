@@ -10,15 +10,15 @@ Use a current Wang compiler with the recoverable TCP window, polling and monoton
 dependency pinned to a reviewed commit, or check out alongside your project.
 
 ```wang
-import "../wang-nats/src/Lib.wang" as nats;
+import "../wang-nats/src/Lib.wang" as Nats;
 
 fn main() {
     // Trusted local broker, plaintext, unauthenticated.
-    var connection = nats.Connect("127.0.0.1:4222", 1048576, 3000);
+    var connection = Nats.Connect("127.0.0.1:4222", 1048576, 3000);
     if (connection.Ready) {
-        var published = nats.Publish(connection, "game.events", "", b"ready");
+        var published = Nats.Publish(connection, "game.events", "", b"ready");
         Assert(published);
-        nats.Close(connection);
+        Nats.Close(connection);
     }
 }
 ```
@@ -138,3 +138,8 @@ same payload without copying on subscription validation. Existing top-level
 API is retained. Strict package and consumer checks pass, 19 affected VM and
 19 native local fixtures pass (including binary carry, deadlines and identity).
 No real NATS broker, TLS, auth or durable delivery test was performed.
+
+## Canonical import migration
+
+Code-visible imports now use PascalCase; Git distribution name and identity are unchanged.
+The exact current Mac primary development compiler (SHA-256 b7c9c8a64b3e59d69c2d40139d49d520bb4056db38e4ac94c7d5b29cd414964b) verified ownership checking and 19/19 strict VM tests under CWANG=0. This is the focused migration receipt, not a final release/compiler or new Windows/Linux/native acceptance claim.

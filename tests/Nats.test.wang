@@ -1,46 +1,46 @@
-import "../src/Lib.wang" as nats;
+import "../src/Lib.wang" as Nats;
 
 @Test
 fn PublishFrames() {
-    var frame = nats.EncodePublish("game.join", "", b"hello", 1024);
+    var frame = Nats.EncodePublish("game.join", "", b"hello", 1024);
     Assert(frame.Ok);
     AssertEq(frame.Data.AsString(), "PUB game.join 5\r\nhello\r\n");
-    AssertEq(nats.EncodePublish("game.join", "_INBOX.1", b"", 1024).Data.AsString(), "PUB game.join _INBOX.1 0\r\n\r\n");
-    Assert(!nats.EncodePublish("bad\r\nPING", "", b"x", 1024).Ok);
-    Assert(!nats.EncodePublish("foo.*", "", b"x", 1024).Ok);
-    Assert(!nats.EncodePublish("foo..bar", "", b"x", 1024).Ok);
-    Assert(!nats.EncodePublish("foo", "", b"xx", 1).Ok);
+    AssertEq(Nats.EncodePublish("game.join", "_INBOX.1", b"", 1024).Data.AsString(), "PUB game.join _INBOX.1 0\r\n\r\n");
+    Assert(!Nats.EncodePublish("bad\r\nPING", "", b"x", 1024).Ok);
+    Assert(!Nats.EncodePublish("foo.*", "", b"x", 1024).Ok);
+    Assert(!Nats.EncodePublish("foo..bar", "", b"x", 1024).Ok);
+    Assert(!Nats.EncodePublish("foo", "", b"xx", 1).Ok);
 }
 
 @Test
 fn SubscribeFrames() {
-    AssertEq(nats.EncodeSubscribe("game.*.>", "workers", 1), "SUB game.*.> workers 1\r\n");
-    AssertEq(nats.EncodeSubscribe("game.>", "", 2), "SUB game.> 2\r\n");
-    AssertEq(nats.EncodeSubscribe("game.>.bad", "", 2), "");
-    AssertEq(nats.EncodeSubscribe("game", "bad group", 2), "");
-    AssertEq(nats.EncodeSubscribe("game", "", 0), "");
-    AssertEq(nats.EncodeUnsubscribe(2, 1), "UNSUB 2 1\r\n");
-    AssertEq(nats.EncodeUnsubscribe(2, 0), "UNSUB 2\r\n");
+    AssertEq(Nats.EncodeSubscribe("game.*.>", "workers", 1), "SUB game.*.> workers 1\r\n");
+    AssertEq(Nats.EncodeSubscribe("game.>", "", 2), "SUB game.> 2\r\n");
+    AssertEq(Nats.EncodeSubscribe("game.>.bad", "", 2), "");
+    AssertEq(Nats.EncodeSubscribe("game", "bad group", 2), "");
+    AssertEq(Nats.EncodeSubscribe("game", "", 0), "");
+    AssertEq(Nats.EncodeUnsubscribe(2, 1), "UNSUB 2 1\r\n");
+    AssertEq(Nats.EncodeUnsubscribe(2, 0), "UNSUB 2\r\n");
 }
 
 @Test
 fn DecodeMessageHeader() {
-    var message = nats.DecodeControl("MSG game.join 7 _INBOX.1 4", 1024);
+    var message = Nats.DecodeControl("MSG game.join 7 _INBOX.1 4", 1024);
     Assert(message.Ok); AssertEq(message.Kind, "MSG"); AssertEq(message.Subject, "game.join");
     AssertEq(message.SubscriptionId, 7); AssertEq(message.Reply, "_INBOX.1"); AssertEq(message.Length, 4);
-    Assert(!nats.DecodeControl("MSG game.join 7 -1", 1024).Ok);
-    Assert(!nats.DecodeControl("MSG game.join 0 1", 1024).Ok);
-    Assert(!nats.DecodeControl("MSG game.join 7 999999999999999999", 1024).Ok);
-    Assert(!nats.DecodeControl("MSG game.join 7 1025", 1024).Ok);
-    Assert(!nats.DecodeControl("HMSG foo 1 2 3", 1024).Ok);
-    AssertEq(nats.DecodeControl("PING", 1024).Kind, "PING");
+    Assert(!Nats.DecodeControl("MSG game.join 7 -1", 1024).Ok);
+    Assert(!Nats.DecodeControl("MSG game.join 0 1", 1024).Ok);
+    Assert(!Nats.DecodeControl("MSG game.join 7 999999999999999999", 1024).Ok);
+    Assert(!Nats.DecodeControl("MSG game.join 7 1025", 1024).Ok);
+    Assert(!Nats.DecodeControl("HMSG foo 1 2 3", 1024).Ok);
+    AssertEq(Nats.DecodeControl("PING", 1024).Kind, "PING");
 }
 
 @Test
 fn BinaryPublish() {
     var payload = Bytes.New(3);
     payload[0] = 0; payload[1] = 255; payload[2] = 10;
-    var frame = nats.EncodePublish("a", "", payload, 100);
+    var frame = Nats.EncodePublish("a", "", payload, 100);
     Assert(frame.Ok);
     AssertEq(frame.Data.Len(), 14);
     AssertEq(frame.Data[9], 0);
@@ -57,7 +57,7 @@ fn LoopbackHandshakeAndRequest() {
     var peer = Net.TcpAccept(listener);
     Net.SetTimeout(peer, 1500);
     Net.TcpSend(peer, r#"INFO {"max_payload":32,"auth_required":false,"tls_required":false}"# + "\r\nPING\r\nPONG\r\n");
-    var client = nats.Handshake(socket, 1024, 1500);
+    var client = Nats.Handshake(socket, 1024, 1500);
     Assert(client.Ready);
     AssertEq(client.Limit, 32);
     // Peer supplies a binary response; read from the live TCP socket, not a codec mock.
@@ -66,7 +66,7 @@ fn LoopbackHandshakeAndRequest() {
     payload[0] = 0; payload[1] = 255; payload[2] = 3;
     Net.TcpSendBytes(peer, payload);
     Net.TcpSend(peer, "\r\n");
-    var response = nats.Request(client, "game.match", "_INBOX.test", b"join");
+    var response = Nats.Request(client, "game.match", "_INBOX.test", b"join");
     Assert(response.Ok);
     AssertEq(response.Data.Len(), 3);
     AssertEq(response.Data[0], 0); AssertEq(response.Data[1], 255);
@@ -80,7 +80,7 @@ fn LoopbackHandshakeAndRequest() {
     Assert(commands.Contains("CONNECT "));
     Assert(commands.Contains("PING\r\nPONG\r\n"));
     Assert(commands.Contains("SUB _INBOX.test 1\r\nUNSUB 1 1\r\n"));
-    nats.Close(client);
+    Nats.Close(client);
     Net.Close(peer); Net.Close(listener);
 }
 
@@ -91,7 +91,7 @@ fn RejectTlsRequirement() {
     var peer = Net.TcpAccept(listener);
     Net.SetTimeout(peer, 1500);
     Net.TcpSend(peer, r#"INFO {"max_payload":32,"tls_required":true}"# + "\r\n");
-    var client = nats.Handshake(socket, 1024, 1500);
+    var client = Nats.Handshake(socket, 1024, 1500);
     Assert(!client.Ready); Assert(client.Closed);
     // No plaintext CONNECT packet emitted.
     AssertEq(Net.TcpRecv(peer, 256), "");
@@ -105,7 +105,7 @@ fn MalformedInfoRejected() {
     var peer = Net.TcpAccept(listener);
     Net.SetTimeout(peer, 1500);
     Net.TcpSend(peer, "INFO not-valid-json\r\n");
-    var client = nats.Handshake(socket, 1024, 1500);
+    var client = Nats.Handshake(socket, 1024, 1500);
     Assert(!client.Ready); Assert(client.Closed);
     AssertEq(Net.TcpRecv(peer, 256), "");
     Net.Close(peer); Net.Close(listener);
@@ -118,7 +118,7 @@ fn RejectAuthRequirement() {
     var peer = Net.TcpAccept(listener);
     Net.SetTimeout(peer, 1500);
     Net.TcpSend(peer, r#"INFO {"max_payload":32,"auth_required":true}"# + "\r\n");
-    var client = nats.Handshake(socket, 1024, 1500);
+    var client = Nats.Handshake(socket, 1024, 1500);
     Assert(!client.Ready); Assert(client.Closed);
     AssertEq(Net.TcpRecv(peer, 256), "");
     Net.Close(peer); Net.Close(listener);
@@ -135,17 +135,17 @@ fn BufferedFrames() {
     large[0] = 255; large[8191] = 13; large[8999] = 42;
     Net.TcpSendBytes(peer, large);
     Net.TcpSend(peer, "\r\nMSG game.hello 1 1\r\nx\r\n");
-    var client = nats.Handshake(socket, 16384, 1500);
+    var client = Nats.Handshake(socket, 16384, 1500);
     Assert(client.Ready);
-    Assert(nats.Subscribe(client, "game.hello", "", 1));
-    var first = nats.Receive(client);
+    Assert(Nats.Subscribe(client, "game.hello", "", 1));
+    var first = Nats.Receive(client);
     Assert(first.Ok); AssertEq(first.Data.Len(), 0);
-    var second = nats.Receive(client);
+    var second = Nats.Receive(client);
     Assert(second.Ok); AssertEq(second.Data.Len(), 9000);
     AssertEq(second.Data[0], 255); AssertEq(second.Data[8191], 13); AssertEq(second.Data[8999], 42);
-    var third = nats.Receive(client);
+    var third = Nats.Receive(client);
     Assert(third.Ok); AssertEq(third.Data.AsString(), "x");
-    nats.Close(client);
+    Nats.Close(client);
     Net.Close(peer); Net.Close(listener);
 }
 
@@ -156,30 +156,30 @@ fn InvalidBufferedDelimiterCloses() {
     var peer = Net.TcpAccept(listener);
     Net.SetTimeout(peer, 1500);
     Net.TcpSend(peer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\nMSG game.hello 1 1\r\nx!!MSG game.hello 1 1\r\ny\r\n");
-    var client = nats.Handshake(socket, 1024, 1500);
+    var client = Nats.Handshake(socket, 1024, 1500);
     Assert(client.Ready);
-    Assert(nats.Subscribe(client, "game.hello", "", 1));
-    Assert(!nats.Receive(client).Ok); Assert(client.Closed);
-    Assert(!nats.Receive(client).Ok);
+    Assert(Nats.Subscribe(client, "game.hello", "", 1));
+    Assert(!Nats.Receive(client).Ok); Assert(client.Closed);
+    Assert(!Nats.Receive(client).Ok);
     Net.Close(peer); Net.Close(listener);
 }
 
 @Test
 fn RecoverableConnectAndHandshakeDeadline() {
-    var malformed = nats.Connect("not-an-ipv4:4222", 1024, 50);
+    var malformed = Nats.Connect("not-an-ipv4:4222", 1024, 50);
     Assert(!malformed.Ready); Assert(malformed.Closed);
     AssertEq(malformed.LastError, "connect failed");
-    Assert(nats.Connect("127.0.0.1:4222", 1024, 60001).Closed);
+    Assert(Nats.Connect("127.0.0.1:4222", 1024, 60001).Closed);
     var listener = Net.TcpListen("127.0.0.1:0");
     var address = Net.LocalAddr(listener);
     var started = Time.NowUs();
-    var expired = nats.Connect(address, 1024, 50);
+    var expired = Nats.Connect(address, 1024, 50);
     var elapsed = Time.NowUs()-started;
     Assert(expired.Closed); Assert(!expired.Ready);
     AssertEq(expired.LastError, "timeout");
     Assert(elapsed >= 40000 && elapsed < 2000000);
     Net.Close(listener);
-    var refused = nats.Connect(address, 1024, 50);
+    var refused = Nats.Connect(address, 1024, 50);
     Assert(refused.Closed);
     Assert(!refused.Ready);
 }
@@ -190,16 +190,16 @@ fn PartialMessageDeadlineAndClose() {
     var socket = Net.TcpConnect(Net.LocalAddr(listener));
     var peer = Net.TcpAccept(listener);
     Net.TcpSend(peer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\nMSG game.hello 1 4\r\nx");
-    var client = nats.Handshake(socket, 1024, 100);
+    var client = Nats.Handshake(socket, 1024, 100);
     Assert(client.Ready);
-    Assert(nats.Subscribe(client, "game.hello", "", 1));
+    Assert(Nats.Subscribe(client, "game.hello", "", 1));
     var started = Time.NowUs();
-    var message = nats.Receive(client);
+    var message = Nats.Receive(client);
     var elapsed = Time.NowUs()-started;
     Assert(!message.Ok); AssertEq(message.Detail, "timeout");
     Assert(client.Closed); Assert(!client.Ready);
     Assert(elapsed >= 80000 && elapsed < 2000000);
-    nats.Close(client);
+    Nats.Close(client);
     Net.Close(peer); Net.Close(listener);
 }
 
@@ -210,10 +210,10 @@ fn RequestTimeoutNoReplay() {
     var peer = Net.TcpAccept(listener);
     Net.SetTimeout(peer, 1500);
     Net.TcpSend(peer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\n");
-    var client = nats.Handshake(socket, 1024, 100);
+    var client = Nats.Handshake(socket, 1024, 100);
     Assert(client.Ready);
     var started = Time.NowUs();
-    var message = nats.Request(client, "game.join", "_INBOX.1", b"hello");
+    var message = Nats.Request(client, "game.join", "_INBOX.1", b"hello");
     var elapsed = Time.NowUs()-started;
     Assert(!message.Ok); AssertEq(message.Detail, "timeout");
     Assert(client.Closed);
@@ -235,12 +235,12 @@ fn TruncatedPeerCloseIsRecoverable() {
     var socket = Net.TcpConnect(Net.LocalAddr(listener));
     var peer = Net.TcpAccept(listener);
     Net.TcpSend(peer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\n");
-    var client = nats.Handshake(socket, 1024, 1500);
+    var client = Nats.Handshake(socket, 1024, 1500);
     Assert(client.Ready);
-    Assert(nats.Subscribe(client, "game.hello", "", 1));
+    Assert(Nats.Subscribe(client, "game.hello", "", 1));
     Net.TcpSend(peer, "MSG game.hello 1 4\r\nx");
     Net.Close(peer);
-    var received = nats.Receive(client);
+    var received = Nats.Receive(client);
     Assert(!received.Ok); Assert(client.Closed);
     Assert(received.Detail.Contains("connection closed"));
     Net.Close(listener);
@@ -253,12 +253,12 @@ fn PublisherFlushAndClose() {
     var peer = Net.TcpAccept(listener);
     Net.SetTimeout(peer, 1500);
     Net.TcpSend(peer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\n");
-    var client = nats.Handshake(socket, 1024, 100);
+    var client = Nats.Handshake(socket, 1024, 100);
     Assert(client.Ready);
-    Assert(nats.Publish(client, "game.event", "", b"done"));
+    Assert(Nats.Publish(client, "game.event", "", b"done"));
     // Fake peer is trusted and sends its ordered acknowledgement; actual broker parity is separate.
     Net.TcpSend(peer, "PING\r\nPONG\r\n");
-    Assert(nats.FlushAndClose(client));
+    Assert(Nats.FlushAndClose(client));
     Assert(client.Closed);
     var input = "";
     while (true) {
@@ -277,20 +277,20 @@ fn FlushTimeoutAndSubscribedRejection() {
     var socket = Net.TcpConnect(Net.LocalAddr(listener));
     var peer = Net.TcpAccept(listener);
     Net.TcpSend(peer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\n");
-    var client = nats.Handshake(socket, 1024, 50);
+    var client = Nats.Handshake(socket, 1024, 50);
     Assert(client.Ready);
-    Assert(!nats.Flush(client));
+    Assert(!Nats.Flush(client));
     AssertEq(client.LastError, "timeout");
     Assert(client.Closed);
     Net.Close(peer);
     var secondSocket = Net.TcpConnect(Net.LocalAddr(listener));
     var secondPeer = Net.TcpAccept(listener);
     Net.TcpSend(secondPeer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\n");
-    var second = nats.Handshake(secondSocket, 1024, 50);
+    var second = Nats.Handshake(secondSocket, 1024, 50);
     Assert(second.Ready);
-    Assert(nats.Subscribe(second, "game.>", "", 1));
-    Assert(!nats.Flush(second)); Assert(second.Ready);
-    Assert(!nats.FlushAndClose(second)); Assert(second.Closed);
+    Assert(Nats.Subscribe(second, "game.>", "", 1));
+    Assert(!Nats.Flush(second)); Assert(second.Ready);
+    Assert(!Nats.FlushAndClose(second)); Assert(second.Closed);
     Net.Close(secondPeer); Net.Close(listener);
 }
 
@@ -301,28 +301,28 @@ fn SubscriptionIdentityAndAbsoluteMaximum() {
     var peer = Net.TcpAccept(listener);
     Net.SetTimeout(peer, 1500);
     Net.TcpSend(peer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\n");
-    var client = nats.Handshake(socket, 1024, 1500);
+    var client = Nats.Handshake(socket, 1024, 1500);
     Assert(client.Ready);
-    Assert(nats.Subscribe(client, "game.*.>", "", 7));
+    Assert(Nats.Subscribe(client, "game.*.>", "", 7));
     AssertEq(client.Subscriptions, 1);
-    Assert(!nats.Subscribe(client, "other", "", 7));
-    Assert(!nats.Subscribe(client, "other", "", 6));
-    Assert(!nats.Unsubscribe(client, 8, 0));
-    Assert(nats.Unsubscribe(client, 7, 2));
-    Assert(!nats.Unsubscribe(client, 7, 3));
+    Assert(!Nats.Subscribe(client, "other", "", 7));
+    Assert(!Nats.Subscribe(client, "other", "", 6));
+    Assert(!Nats.Unsubscribe(client, 8, 0));
+    Assert(Nats.Unsubscribe(client, 7, 2));
+    Assert(!Nats.Unsubscribe(client, 7, 3));
     Net.TcpSend(peer, "MSG game.join.eu 7 1\r\na\r\nMSG game.leave.us 7 1\r\nb\r\n");
-    AssertEq(nats.Receive(client).Data.AsString(), "a");
+    AssertEq(Nats.Receive(client).Data.AsString(), "a");
     AssertEq(client.Subscriptions, 1);
-    AssertEq(nats.Receive(client).Data.AsString(), "b");
+    AssertEq(Nats.Receive(client).Data.AsString(), "b");
     AssertEq(client.Subscriptions, 0);
-    Assert(!nats.Subscribe(client, "game", "", 7));
-    Assert(nats.Subscribe(client, "game", "", 8));
-    Assert(nats.Unsubscribe(client, 8, 0));
+    Assert(!Nats.Subscribe(client, "game", "", 7));
+    Assert(Nats.Subscribe(client, "game", "", 8));
+    Assert(Nats.Unsubscribe(client, 8, 0));
     AssertEq(client.Subscriptions, 0);
     // A previously subscribed connection is not safe for a dedicated request/flush.
-    Assert(!nats.Flush(client)); Assert(client.Ready);
-    Assert(!nats.Request(client, "game.join", "_INBOX.1", b"x").Ok);
-    nats.Close(client);
+    Assert(!Nats.Flush(client)); Assert(client.Ready);
+    Assert(!Nats.Request(client, "game.join", "_INBOX.1", b"x").Ok);
+    Nats.Close(client);
     var input = "";
     while (true) {
         var next = Net.TcpRecv(peer, 1024);
@@ -340,23 +340,23 @@ fn SubscriptionMismatchClosesWithoutDelivery() {
     var socket = Net.TcpConnect(Net.LocalAddr(listener));
     var peer = Net.TcpAccept(listener);
     Net.TcpSend(peer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\n");
-    var client = nats.Handshake(socket, 1024, 1500);
+    var client = Nats.Handshake(socket, 1024, 1500);
     Assert(client.Ready);
-    Assert(nats.Subscribe(client, "game.>", "", 1));
+    Assert(Nats.Subscribe(client, "game.>", "", 1));
     Net.TcpSend(peer, "MSG game 1 1\r\nx\r\n");
-    var mismatch = nats.Receive(client);
+    var mismatch = Nats.Receive(client);
     Assert(!mismatch.Ok); AssertEq(mismatch.Detail, "subject does not match subscription");
     AssertEq(mismatch.Data.Len(), 0); Assert(client.Closed);
     Net.Close(peer);
     var nextSocket = Net.TcpConnect(Net.LocalAddr(listener));
     var nextPeer = Net.TcpAccept(listener);
     Net.TcpSend(nextPeer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\n");
-    var second = nats.Handshake(nextSocket, 1024, 1500);
+    var second = Nats.Handshake(nextSocket, 1024, 1500);
     Assert(second.Ready);
-    Assert(nats.Subscribe(second, "game.*", "", 1));
-    Assert(nats.Unsubscribe(second, 1, 0));
+    Assert(Nats.Subscribe(second, "game.*", "", 1));
+    Assert(Nats.Unsubscribe(second, 1, 0));
     Net.TcpSend(nextPeer, "MSG game.join 1 1\r\nx\r\n");
-    var late = nats.Receive(second);
+    var late = Nats.Receive(second);
     Assert(!late.Ok); AssertEq(late.Detail, "unexpected subscription id");
     AssertEq(late.Data.Len(), 0); Assert(second.Closed);
     Net.Close(nextPeer); Net.Close(listener);
@@ -369,14 +369,14 @@ fn DedicatedRequestsNeverReuseSubscriptionId() {
     var peer = Net.TcpAccept(listener);
     Net.SetTimeout(peer, 1500);
     Net.TcpSend(peer, r#"INFO {"max_payload":1024}"# + "\r\nPONG\r\nMSG _INBOX.first 1 1\r\na\r\nMSG _INBOX.second 2 1\r\nb\r\n");
-    var client = nats.Handshake(socket, 1024, 1500);
+    var client = Nats.Handshake(socket, 1024, 1500);
     Assert(client.Ready);
-    var first = nats.Request(client, "game.join", "_INBOX.first", b"x");
+    var first = Nats.Request(client, "game.join", "_INBOX.first", b"x");
     Assert(first.Ok); AssertEq(first.SubscriptionId, 1);
     AssertEq(client.Subscriptions, 0);
-    var second = nats.Request(client, "game.join", "_INBOX.second", b"x");
+    var second = Nats.Request(client, "game.join", "_INBOX.second", b"x");
     Assert(second.Ok); AssertEq(second.SubscriptionId, 2);
     AssertEq(client.Subscriptions, 0);
-    nats.Close(client);
+    Nats.Close(client);
     Net.Close(peer); Net.Close(listener);
 }

@@ -1,5 +1,5 @@
 // Core NATS wire codec. Bounded allocations; binary payloads never pass through strings.
-import jsonwire;
+import JsonWire;
 pub class Encoded {
     Ok: bool;
     Data: bytes;
@@ -419,7 +419,7 @@ fn HandshakeUntil(socket: int64, limit: int32, timeoutMs: int32, deadlineUs: int
     var info = client.ReadFrame();
     if (!info.Ok || info.Kind != "INFO") { client.Close(); return client; }
     var raw = info.Detail.AsBytes();
-    if (!jsonwire.scan_window(raw, 0, raw.Len(), 8192, 16, 1024).ok) { client.Close(); return client; }
+    if (!JsonWire.scan_window(raw, 0, raw.Len(), 8192, 16, 1024).ok) { client.Close(); return client; }
     var settings = Json.Parse(info.Detail);
     if (Json.Type(settings) != "object") { client.Close(); return client; }
     if ((Json.Has(settings, "tls_required") && Json.Type(Json.Get(settings, "tls_required")) != "bool") ||
